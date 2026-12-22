@@ -398,7 +398,7 @@ impl ImageViewer {
         // bin−1 more than the frame has. Map only the frame's extent onto
         // `image_rect` so hover, ROI and overlay geometry stay exact.
         let uv_max = {
-            let [bw, bh] = self.image.size;
+            let [bw, bh] = self.image.resolution();
             Pos2::new(
                 width as f32 / (bw as u32 * bin) as f32,
                 height as f32 / (bh as u32 * bin) as f32,
@@ -556,7 +556,6 @@ impl ImageViewer {
         let (w, h) = (width as usize, height as usize);
         let bin = (bin.max(1) as usize).min(w.max(1)).min(h.max(1));
         let (bw, bh) = (w.div_ceil(bin), h.div_ceil(bin));
-        let npix = bw * bh;
         let shading = Shading::new(params, colormap);
         let shade = shading.shader(colormap);
 
@@ -565,21 +564,20 @@ impl ImageViewer {
         }
 
         let img = Arc::make_mut(&mut self.image);
-        if img.size != [bw, bh] || img.pixels.len() != npix {
-            img.size = [bw, bh];
-            img.source_size = Vec2::new(bw as f32, bh as f32);
-            img.pixels.resize(npix, Color32::BLACK);
+        if img.resolution() != [bw, bh] {
+            *img = ColorImage::filled([bw, bh], Color32::BLACK);
         }
+        let pixels = img.pixels_mut();
 
         if bin > 1 {
             match mono_data {
                 Pixels::U16(v) => {
                     let lut = &self.lut;
-                    bin_mean_shade(v.as_slice(), w, h, bin, &mut img.pixels, |m| {
+                    bin_mean_shade(v.as_slice(), w, h, bin, pixels, |m| {
                         lut[((m + 0.5) as usize).min(u16::MAX as usize)]
                     });
                 }
-                Pixels::F32(v) => bin_mean_shade(v.as_slice(), w, h, bin, &mut img.pixels, &shade),
+                Pixels::F32(v) => bin_mean_shade(v.as_slice(), w, h, bin, pixels, &shade),
             }
             return;
         }
@@ -587,7 +585,7 @@ impl ImageViewer {
         match mono_data {
             Pixels::U16(v) => {
                 let lut = &self.lut;
-                img.pixels
+                pixels
                     .par_chunks_mut(w)
                     .zip(v.as_slice().par_chunks(w))
                     .for_each(|(dst, src)| {
@@ -597,7 +595,7 @@ impl ImageViewer {
                     });
             }
             Pixels::F32(v) => {
-                img.pixels
+                pixels
                     .par_chunks_mut(w)
                     .zip(v.as_slice().par_chunks(w))
                     .for_each(|(dst, src)| {
@@ -768,13 +766,13 @@ mod tests {
 
         let mut vu = ImageViewer::new();
         vu.update_rgba(&u, w, h, 1, params, &cmap);
-        let px_u = vu.image.pixels.clone();
+        let px_u = vu.image.pixels().to_vec();
 
         let mut vf = ImageViewer::new();
         vf.update_rgba(&f, w, h, 1, params, &cmap);
 
-        assert_eq!(px_u, vf.image.pixels, "u16 vs f32 pixels differ for {kind:?}");
-        assert_eq!(vu.image.size, [w as usize, h as usize]);
+        assert_eq!(px_u, vf.image.pixels(), "u16 vs f32 pixels differ for {kind:?}");
+        assert_eq!(vu.image.resolution(), [w as usize, h as usize]);
     }
 
     /// Timing of the recolor paths at a 26 Mpix (SC571CC) frame. Ignored by
@@ -858,20 +856,20 @@ mod tests {
 
         let mut vf = ImageViewer::new();
         vf.update_rgba(&Pixels::F32(Arc::new(raw.iter().map(|&x| x as f32).collect())), w, h, bin as u32, &params, &cmap);
-        assert_eq!(vf.image.size, [bw, bh]);
+        assert_eq!(vf.image.resolution(), [bw, bh]);
         let expect_f: Vec<Color32> = means.iter().map(|&m| shade(m)).collect();
-        assert_eq!(vf.image.pixels, expect_f);
+        assert_eq!(vf.image.pixels(), expect_f);
 
         let mut vu = ImageViewer::new();
         vu.update_rgba(&Pixels::U16(Arc::new(raw.clone())), w, h, bin as u32, &params, &cmap);
         let expect_u: Vec<Color32> = means.iter().map(|&m| shade(m.round())).collect();
-        assert_eq!(vu.image.pixels, expect_u);
+        assert_eq!(vu.image.pixels(), expect_u);
 
         // Bin 1 is the unbinned path, byte for byte.
         let mut v1 = ImageViewer::new();
         v1.update_rgba(&Pixels::U16(Arc::new(raw.clone())), w, h, 1, &params, &cmap);
         let expect_1: Vec<Color32> = raw.iter().map(|&x| shade(x as f32)).collect();
-        assert_eq!(v1.image.pixels, expect_1);
+        assert_eq!(v1.image.pixels(), expect_1);
     }
 
     #[test]

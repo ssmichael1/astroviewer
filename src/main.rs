@@ -3762,7 +3762,7 @@ impl ViewerApp {
                                     }
                                     // Write only once the user is done editing — sending
                                     // per keystroke would set half-typed addresses.
-                                    let dirty_id = egui::Id::new(("gev_ip_dirty", &c.name));
+                                    let dirty_id = egui::Id::unique(("gev_ip_dirty", &c.name));
                                     let mut dirty: bool =
                                         ui.data(|d| d.get_temp(dirty_id)).unwrap_or(false);
                                     dirty |= edited;
@@ -4039,7 +4039,7 @@ impl ViewerApp {
 
         if !caps.is_writable {
             // Read-only control
-            egui::Grid::new(egui::Id::new("ctrl").with(&caps.name))
+            egui::Grid::new(egui::Id::unique("ctrl").with(&caps.name))
                 .num_columns(2).spacing([4.0, 4.0]).show(ui, |ui| {
                 ctrl_label(ui, label_w, &caps.name);
                 ui.label(egui::RichText::new(format_control_value(caps.control_type, cv.1))
@@ -4048,7 +4048,7 @@ impl ViewerApp {
             });
         } else if caps.max_value - caps.min_value <= 1 {
             // Boolean toggle
-            egui::Grid::new(egui::Id::new("ctrl").with(&caps.name))
+            egui::Grid::new(egui::Id::unique("ctrl").with(&caps.name))
                 .num_columns(2).spacing([4.0, 4.0]).show(ui, |ui| {
                 ctrl_label(ui, label_w, "");
                 let mut on = cv.1 != 0;
@@ -4059,7 +4059,7 @@ impl ViewerApp {
             });
         } else {
             let is_exposure = caps.control_type == svbony::ControlType::Exposure;
-            egui::Grid::new(egui::Id::new("ctrl").with(&caps.name))
+            egui::Grid::new(egui::Id::unique("ctrl").with(&caps.name))
                 .num_columns(4).spacing([4.0, 4.0]).show(ui, |ui| {
                 // Label
                 ctrl_label(ui, label_w, &caps.name);
@@ -4919,7 +4919,7 @@ fn indi_property_rows(
         match &mut el.value {
             IndiValue::Number { value, min, max, step, .. } => {
                 if writable {
-                    let id = egui::Id::new(("indi_num", &pdev, &pname, &el.name));
+                    let id = egui::Id::unique(("indi_num", &pdev, &pname, &el.name));
                     let speed = if *step > 0.0 {
                         *step
                     } else if *max > *min {
@@ -4957,7 +4957,7 @@ fn indi_property_rows(
                 if writable {
                     // Edit a temp buffer while focused; commit on Enter so
                     // half-typed values never hit the wire.
-                    let id = egui::Id::new(("indi_text", &pdev, &pname, &el.name));
+                    let id = egui::Id::unique(("indi_text", &pdev, &pname, &el.name));
                     let mut buf: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| t.clone());
                     let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(160.0));
                     if r.lost_focus() {

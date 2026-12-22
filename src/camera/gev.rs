@@ -794,7 +794,7 @@ fn inflate_genicam_zip(bytes: &[u8]) -> anyhow::Result<String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        if entry.name().to_ascii_lowercase().ends_with(".xml") {
+        if entry.name_raw().to_ascii_lowercase().ends_with(b".xml") {
             let mut s = String::new();
             entry.read_to_string(&mut s)?;
             return Ok(s);

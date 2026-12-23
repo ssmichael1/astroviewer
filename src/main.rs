@@ -2612,7 +2612,7 @@ impl ViewerApp {
                 ui.add_space(4.0);
                 let mut fps = self.fits_fps.load(Ordering::Relaxed);
                 let changed = widgets::tip(ui, "Rate at which frames of the FITS file are replayed (loops)", |ui| {
-                    widgets::styled_slider_u32(ui, &mut fps, 1..=60, "Playback FPS", &pal)
+                    widgets::styled_slider_u32(ui, &mut fps, 1..=60, "Playback FPS", &pal).changed()
                 });
                 if changed {
                     self.fits_fps.store(fps, Ordering::Relaxed);
@@ -2623,21 +2623,21 @@ impl ViewerApp {
                     let pos = self.fits_playback.pos.load(Ordering::Relaxed).min(nframes - 1);
                     let mut frame_no = pos as u32 + 1;
                     let scrubbed = widgets::tip(ui, "Drag to jump to a frame of the file", |ui| {
-                        widgets::styled_slider_u32(ui, &mut frame_no, 1..=nframes as u32, "Frame", &pal)
+                        widgets::styled_slider_u32(ui, &mut frame_no, 1..=nframes as u32, "Frame", &pal).changed()
                     });
                     if scrubbed && frame_no as usize != pos + 1 {
                         self.fits_seek(frame_no as i64 - 1);
                     }
                     let paused = self.fits_playback.paused.load(Ordering::Relaxed);
                     ui.horizontal(|ui| {
-                        if widgets::tip(ui, "Previous frame (,)", |ui| widgets::styled_button(ui, "\u{25C0}", &pal)) {
+                        if widgets::tip(ui, "Previous frame (,)", |ui| widgets::styled_button(ui, "\u{25C0}", &pal).clicked()) {
                             self.fits_step(-1);
                         }
                         let (label, tip) = if paused { ("Play", "Resume playback") } else { ("Pause", "Hold the current frame") };
-                        if widgets::tip(ui, tip, |ui| widgets::styled_button(ui, label, &pal)) {
+                        if widgets::tip(ui, tip, |ui| widgets::styled_button(ui, label, &pal).clicked()) {
                             if paused { self.play_or_resume(); } else { self.pause_or_stop(); }
                         }
-                        if widgets::tip(ui, "Next frame (.)", |ui| widgets::styled_button(ui, "\u{25B6}", &pal)) {
+                        if widgets::tip(ui, "Next frame (.)", |ui| widgets::styled_button(ui, "\u{25B6}", &pal).clicked()) {
                             self.fits_step(1);
                         }
                         ui.label(egui::RichText::new(format!("{} / {}", pos + 1, nframes)).monospace().size(12.0).color(pal.text_secondary));
@@ -2649,7 +2649,7 @@ impl ViewerApp {
             // addresses, FITS files — lives in the Connect dialog.
             ui.add_space(6.0);
             let tip = format!("Choose a camera, INDI server, or FITS file ({})", ui.ctx().format_shortcut(&SC_CONNECT));
-            if widgets::tip(ui, &tip, |ui| widgets::styled_button(ui, "Connect\u{2026}", &pal)) {
+            if widgets::tip(ui, &tip, |ui| widgets::styled_button(ui, "Connect\u{2026}", &pal).clicked()) {
                 self.connect_dialog_open = true;
             }
         });
@@ -2668,7 +2668,7 @@ impl ViewerApp {
             egui::Grid::new("display_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.set_width(label_w); ui.label("Colormap"); });
                 let changed = widgets::tip(ui, "False-color palette applied to the scaled pixel values", |ui| {
-                    widgets::combo_box(ui, "colormap", "", &mut self.colormap.kind, &cmap_options, &pal)
+                    widgets::combo_box(ui, "colormap", "", &mut self.colormap.kind, &cmap_options, &pal).changed()
                 });
                 if changed {
                     self.colormap = Colormap::new(self.colormap.kind);
@@ -2677,13 +2677,13 @@ impl ViewerApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.set_width(label_w); ui.label("Scale"); });
                 widgets::tip(ui, "How the display min/max are chosen.\nFull Range: the sensor bit depth.\nAuto: this frame's min and max.\nZScale: robust range that ignores outliers (DS9-style).\nManual: set below, or drag the lines on the histogram.", |ui| {
-                    widgets::combo_box(ui, "scale_mode", "", &mut self.scale_mode, ScaleMode::ALL, &pal);
+                    widgets::combo_box(ui, "scale_mode", "", &mut self.scale_mode, ScaleMode::ALL, &pal).changed();
                 });
                 ui.end_row();
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.set_width(label_w); ui.label("Transfer"); });
                 widgets::tip(ui, "Linear (with gamma), or asinh to compress a high dynamic range so faint detail and bright cores both stay visible", |ui| {
-                    widgets::combo_box(ui, "transfer_fn", "", &mut self.display_params.transfer, imageview::TransferFn::ALL, &pal);
+                    widgets::combo_box(ui, "transfer_fn", "", &mut self.display_params.transfer, imageview::TransferFn::ALL, &pal).changed();
                 });
                 ui.end_row();
 
@@ -2705,8 +2705,8 @@ impl ViewerApp {
                         imageview::TransferFn::Asinh => "Asinh softening: larger values boost the faint end more strongly (log-spaced slider)",
                     };
                     widgets::tip(ui, gamma_tip, |ui| {
-                        ui.allocate_ui(egui::vec2(100.0, 20.0), |ui| {
-                            widgets::styled_slider_bare(ui, &mut log_gamma, -1.0..=log_max, &pal);
+                        ui.allocate_ui(egui::vec2(100.0, widgets::CONTROL_H), |ui| {
+                            widgets::styled_slider_bare(ui, &mut log_gamma, -1.0..=log_max, &pal).changed();
                         });
                     });
                     self.display_params.gamma = 10.0_f32.powf(log_gamma);
@@ -2719,7 +2719,7 @@ impl ViewerApp {
                     ui.horizontal(|ui| {
                         let was_auto = self.asinh_auto_offset;
                         widgets::tip(ui, "Asinh pivot: the stretch is linear below this level and logarithmic above it.\nAuto tracks the frame median, a robust sky-background estimate.", |ui| {
-                            widgets::styled_checkbox(ui, &mut self.asinh_auto_offset, "Auto", &pal);
+                            widgets::styled_checkbox(ui, &mut self.asinh_auto_offset, "Auto", &pal).changed();
                         });
                         if self.asinh_auto_offset {
                             // Refresh immediately on toggle rather than waiting
@@ -2731,8 +2731,8 @@ impl ViewerApp {
                             }
                         } else {
                             let (off_lo, off_hi) = (self.display_params.scale_min, self.display_params.scale_max);
-                            ui.allocate_ui(egui::vec2(100.0, 20.0), |ui| {
-                                widgets::styled_slider_bare(ui, &mut self.display_params.asinh_offset, off_lo..=off_hi, &pal);
+                            ui.allocate_ui(egui::vec2(100.0, widgets::CONTROL_H), |ui| {
+                                widgets::styled_slider_bare(ui, &mut self.display_params.asinh_offset, off_lo..=off_hi, &pal).changed();
                             });
                         }
                         ui.label(egui::RichText::new(format!("{:.1}", self.display_params.asinh_offset)).monospace().size(12.0));
@@ -2746,7 +2746,7 @@ impl ViewerApp {
                     imageview::TransferFn::Linear => "Reset Gamma",
                     imageview::TransferFn::Asinh => "Reset Alpha",
                 };
-                if widgets::tip(ui, "Back to 1.0 (no stretch)", |ui| widgets::styled_button(ui, reset_label, &pal)) {
+                if widgets::tip(ui, "Back to 1.0 (no stretch)", |ui| widgets::styled_button(ui, reset_label, &pal).clicked()) {
                     self.display_params.gamma = 1.0;
                 }
             });
@@ -2767,10 +2767,10 @@ impl ViewerApp {
                             ui.allocate_ui_with_layout(egui::vec2(label_w, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(label);
                             });
-                            ui.allocate_ui(egui::vec2(100.0, 20.0), |ui| {
-                                widgets::styled_slider_bare(ui, value, range_lo..=range_hi, &pal);
+                            ui.allocate_ui(egui::vec2(100.0, widgets::CONTROL_H), |ui| {
+                                widgets::styled_slider_bare(ui, value, range_lo..=range_hi, &pal).changed();
                             });
-                            ui.add(egui::DragValue::new(value).range(range_lo..=range_hi).speed(step).max_decimals(1));
+                            widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(value).range(range_lo..=range_hi).speed(step).max_decimals(1), &pal);
                         });
                     });
                 };
@@ -2785,10 +2785,10 @@ impl ViewerApp {
             }
             ui.add_space(6.0);
             widgets::tip(ui, "Pixel-coordinate ticks along the image edges", |ui| {
-                widgets::styled_checkbox(ui, &mut self.display_params.show_axes, "Show Axes", &pal);
+                widgets::styled_checkbox(ui, &mut self.display_params.show_axes, "Show Axes", &pal).changed();
             });
             widgets::tip(ui, "Colormap strip labeled with the current display range", |ui| {
-                widgets::styled_checkbox(ui, &mut self.display_params.show_colorbar, "Show Colorbar", &pal);
+                widgets::styled_checkbox(ui, &mut self.display_params.show_colorbar, "Show Colorbar", &pal).changed();
             });
         });
 
@@ -2799,10 +2799,12 @@ impl ViewerApp {
             let was_enabled = self.bg_subtract_enabled;
             if can_bg {
                 widgets::tip(ui, "Subtract a per-pixel temporal percentile taken across every frame of the FITS file (computed on first use)", |ui| {
-                    widgets::styled_checkbox(ui, &mut self.bg_subtract_enabled, "Subtract Background", &pal);
+                    widgets::styled_checkbox(ui, &mut self.bg_subtract_enabled, "Subtract Background", &pal).changed();
                 });
             } else {
-                ui.add_enabled(false, egui::Checkbox::new(&mut self.bg_subtract_enabled, "Subtract Background"));
+                ui.add_enabled_ui(false, |ui| {
+                    widgets::styled_checkbox(ui, &mut self.bg_subtract_enabled, "Subtract Background", &pal);
+                });
                 ui.label(egui::RichText::new("Load a multi-frame FITS to enable").weak().small());
             }
             if can_bg && self.bg_subtract_enabled {
@@ -2815,7 +2817,7 @@ impl ViewerApp {
                 let old_pct = self.bg_percentile;
                 let mut pct_int = (self.bg_percentile * 100.0).round() as u32;
                 widgets::tip(ui, "Percentile across frames taken as each pixel's background; lower rejects more of the moving stars", |ui| {
-                    widgets::styled_slider_u32(ui, &mut pct_int, 10..=50, "Percentile", &pal);
+                    widgets::styled_slider_u32(ui, &mut pct_int, 10..=50, "Percentile", &pal).changed();
                 });
                 self.bg_percentile = pct_int as f32 / 100.0;
                 if self.bg_percentile != old_pct {
@@ -2966,18 +2968,18 @@ impl ViewerApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             widgets::tip(ui, "Plot log₁₀(count + 1) so faint tails stay visible beside the sky peak", |ui| {
-                widgets::styled_checkbox(ui, &mut self.hist_log_y, "Log Y", &pal);
+                widgets::styled_checkbox(ui, &mut self.hist_log_y, "Log Y", &pal).changed();
             });
             if has_rgb {
                 ui.add_space(8.0);
                 widgets::tip(ui, "Overlay per-channel R/G/B histograms of the raw Bayer mosaic (G sits ~2× higher: it covers half the sensor)", |ui| {
-                    widgets::styled_checkbox(ui, &mut self.hist_rgb, "RGB", &pal);
+                    widgets::styled_checkbox(ui, &mut self.hist_rgb, "RGB", &pal).changed();
                 });
             }
             ui.add_space(12.0);
             ui.label(egui::RichText::new("X axis").color(pal.text_secondary));
             widgets::tip(ui, "Full range: the sensor bit depth.\nFit data: the span of pixel values in this frame.\nDisplay range: the current scale min–max.", |ui| {
-                widgets::combo_box(ui, "hist_x_range", "", &mut self.hist_x_range, HistXRange::ALL, &pal);
+                widgets::combo_box(ui, "hist_x_range", "", &mut self.hist_x_range, HistXRange::ALL, &pal).changed();
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -3024,13 +3026,13 @@ impl ViewerApp {
         let (lo, hi) = if hi <= lo { (full_lo, full_hi) } else { (lo, hi) };
 
         let log_y = self.hist_log_y;
-        let main_line = hist_step_line(hist, lo, hi, log_y);
+        let main_line = hist_line(hist, lo, hi, log_y);
         let rgb_lines: Vec<(&'static str, egui::Color32, Vec<[f64; 2]>)> = if has_rgb && self.hist_rgb {
             frame.channel_hists.as_ref().map_or(Vec::new(), |chs| {
                 vec![
-                    ("R", egui::Color32::from_rgb(235, 87, 87), hist_step_line(&chs[0], lo, hi, log_y)),
-                    ("G", egui::Color32::from_rgb(76, 187, 106), hist_step_line(&chs[1], lo, hi, log_y)),
-                    ("B", egui::Color32::from_rgb(96, 165, 250), hist_step_line(&chs[2], lo, hi, log_y)),
+                    ("R", egui::Color32::from_rgb(235, 87, 87), hist_line(&chs[0], lo, hi, log_y)),
+                    ("G", egui::Color32::from_rgb(76, 187, 106), hist_line(&chs[1], lo, hi, log_y)),
+                    ("B", egui::Color32::from_rgb(96, 165, 250), hist_line(&chs[2], lo, hi, log_y)),
                 ]
             })
         } else {
@@ -3071,7 +3073,7 @@ impl ViewerApp {
                 plot_ui.line(
                     egui_plot::Line::new("histogram", egui_plot::PlotPoints::from(main_line))
                         .color(pal.plot_line)
-                        .width(1.5)
+                        .width(1.0)
                         .fill(0.0)
                         .fill_alpha(0.35),
                 );
@@ -3207,7 +3209,7 @@ impl ViewerApp {
             ui.label(egui::RichText::new("Exposure, gain and the camera's other controls appear here once one is open.").small().color(pal.text_secondary));
             ui.add_space(8.0);
             let tip = format!("Choose a camera or INDI server ({})", ui.ctx().format_shortcut(&SC_CONNECT));
-            if widgets::tip(ui, &tip, |ui| widgets::styled_button(ui, "Connect\u{2026}", &pal)) {
+            if widgets::tip(ui, &tip, |ui| widgets::styled_button(ui, "Connect\u{2026}", &pal).clicked()) {
                 self.connect_dialog_open = true;
             }
         });
@@ -3242,12 +3244,12 @@ impl ViewerApp {
                 // entry field still accepts the full range.
                 let slider_max = (controls.exposure_max as f32).min(10_000_000.0);
                 let mut v = controls.exposure_us as f32;
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
                     widgets::styled_slider_log_bare(
                         ui, &mut v,
                         (controls.exposure_min as f32).max(1.0)..=slider_max,
                         &pal,
-                    );
+                    ).changed();
                 });
                 let mut v_us = v.round() as f64;
                 let speed = (v_us * 0.005).max(1.0);
@@ -3271,14 +3273,14 @@ impl ViewerApp {
                             s.parse::<f64>().ok()
                         }
                     });
-                ui.add_sized([value_w, 20.0], dv);
+                widgets::value_box(ui, value_w, dv, &pal);
                 controls.exposure_us = (v_us.round() as u32)
                     .clamp(controls.exposure_min, controls.exposure_max);
                 if controls.exposure_us != old_exp {
                     let _ = handle.cmd_tx.send(ToupCmd::SetExposure(controls.exposure_us));
                 }
                 let mut auto = controls.auto_exposure;
-                if widgets::styled_checkbox(ui, &mut auto, "Auto", &pal) {
+                if widgets::styled_checkbox(ui, &mut auto, "Auto", &pal).changed() {
                     controls.auto_exposure = auto;
                     let _ = handle.cmd_tx.send(ToupCmd::SetAutoExposure(auto));
                 }
@@ -3289,11 +3291,11 @@ impl ViewerApp {
                     ctrl_label(ui, label_w, "AE Target");
                     let old = controls.auto_expo_target;
                     let mut t = controls.auto_expo_target as f32;
-                    ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                        widgets::styled_slider_bare(ui, &mut t, 16.0..=220.0, &pal);
+                    ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                        widgets::styled_slider_bare(ui, &mut t, 16.0..=220.0, &pal).changed();
                     });
                     controls.auto_expo_target = t.round() as u16;
-                    ui.add_sized([value_w, 20.0], egui::DragValue::new(&mut controls.auto_expo_target).range(16..=220));
+                    widgets::value_box(ui, value_w, egui::DragValue::new(&mut controls.auto_expo_target).range(16..=220), &pal);
                     if controls.auto_expo_target != old {
                         let _ = handle.cmd_tx.send(ToupCmd::SetAutoExpoTarget(controls.auto_expo_target));
                     }
@@ -3304,20 +3306,17 @@ impl ViewerApp {
                 ctrl_label(ui, label_w, "Gain");
                 let old_gain = controls.gain;
                 let mut g = controls.gain as f32;
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
                     widgets::styled_slider_bare(
                         ui, &mut g,
                         controls.gain_min as f32..=(controls.gain_max.max(controls.gain_min + 1)) as f32,
                         &pal,
-                    );
+                    ).changed();
                 });
                 controls.gain = g.round() as u16;
-                ui.add_sized(
-                    [value_w, 20.0],
-                    egui::DragValue::new(&mut controls.gain)
-                        .range(controls.gain_min..=controls.gain_max.max(controls.gain_min + 1))
-                        .suffix(" %"),
-                );
+                widgets::value_box(ui, value_w, egui::DragValue::new(&mut controls.gain)
+                    .range(controls.gain_min..=controls.gain_max.max(controls.gain_min + 1))
+                    .suffix(" %"), &pal);
                 if controls.gain != old_gain {
                     let _ = handle.cmd_tx.send(ToupCmd::SetGain(controls.gain));
                 }
@@ -3328,16 +3327,13 @@ impl ViewerApp {
                     ctrl_label(ui, label_w, "Speed Level");
                     let old = controls.speed;
                     let mut s = controls.speed as f32;
-                    ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                        widgets::styled_slider_bare(ui, &mut s, 0.0..=controls.max_speed as f32, &pal);
+                    ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                        widgets::styled_slider_bare(ui, &mut s, 0.0..=controls.max_speed as f32, &pal).changed();
                     });
                     controls.speed = s.round() as u16;
-                    ui.add_sized(
-                        [value_w, 20.0],
-                        egui::DragValue::new(&mut controls.speed)
-                            .range(0..=controls.max_speed)
-                            .suffix(format!(" / {}", controls.max_speed)),
-                    );
+                    widgets::value_box(ui, value_w, egui::DragValue::new(&mut controls.speed)
+                        .range(0..=controls.max_speed)
+                        .suffix(format!(" / {}", controls.max_speed)), &pal);
                     if controls.speed != old {
                         let _ = handle.cmd_tx.send(ToupCmd::SetSpeed(controls.speed));
                     }
@@ -3351,12 +3347,12 @@ impl ViewerApp {
                     if widgets::combo_box(
                         ui, "toup_trig_mode", "", &mut mode,
                         &[(0, "Video"), (1, "Triggered")], &pal,
-                    ) {
+                    ).changed() {
                         controls.trigger_mode = mode != 0;
                         let _ = handle.cmd_tx.send(ToupCmd::SetTriggerMode(controls.trigger_mode));
                     }
                     if controls.trigger_mode
-                        && ui.button("Snap")
+                        && widgets::styled_button(ui, "Snap", &pal)
                             .on_hover_text("Fire one software-triggered exposure")
                             .clicked()
                     {
@@ -3379,7 +3375,7 @@ impl ViewerApp {
                         .map(|(i, s)| (i as u32, s.as_str()))
                         .collect();
                     let mut sel = controls.resolution_index;
-                    if widgets::combo_box(ui, "toup_resolution", "", &mut sel, &opts, &pal) {
+                    if widgets::combo_box(ui, "toup_resolution", "", &mut sel, &opts, &pal).changed() {
                         controls.resolution_index = sel;
                         let _ = handle.cmd_tx.send(ToupCmd::SetResolution(sel));
                         // ROI resets to the new full frame; telemetry corrects.
@@ -3395,7 +3391,7 @@ impl ViewerApp {
                 if controls.is_color {
                     ctrl_label(ui, label_w, "Superpixel");
                     let mut sp = controls.superpixel;
-                    if widgets::styled_checkbox(ui, &mut sp, "2×2 mono bin", &pal) {
+                    if widgets::styled_checkbox(ui, &mut sp, "2×2 mono bin", &pal).changed() {
                         controls.superpixel = sp;
                         let _ = handle.cmd_tx.send(ToupCmd::SetSuperpixel(sp));
                     }
@@ -3414,7 +3410,7 @@ impl ViewerApp {
                 if controls.has_tec {
                     ctrl_label(ui, label_w, "Cooler");
                     let mut on = controls.tec_on;
-                    if widgets::styled_checkbox(ui, &mut on, "TEC on", &pal) {
+                    if widgets::styled_checkbox(ui, &mut on, "TEC on", &pal).changed() {
                         controls.tec_on = on;
                         let _ = handle.cmd_tx.send(ToupCmd::SetOption(toupcam::Opt::TEC, on as i32));
                     }
@@ -3424,17 +3420,14 @@ impl ViewerApp {
                     let old_target = controls.tec_target_c;
                     let mut t = controls.tec_target_c;
                     let (tec_lo, tec_hi) = controls.tec_range;
-                    ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                        widgets::styled_slider_bare(ui, &mut t, tec_lo..=tec_hi, &pal);
+                    ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                        widgets::styled_slider_bare(ui, &mut t, tec_lo..=tec_hi, &pal).changed();
                     });
-                    ui.add_sized(
-                        [value_w, 20.0],
-                        egui::DragValue::new(&mut t)
-                            .range(tec_lo..=tec_hi)
-                            .speed(0.1)
-                            .fixed_decimals(1)
-                            .suffix(" °C"),
-                    );
+                    widgets::value_box(ui, value_w, egui::DragValue::new(&mut t)
+                        .range(tec_lo..=tec_hi)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" °C"), &pal);
                     if (t - old_target).abs() >= 0.05 {
                         controls.tec_target_c = t;
                         let _ = handle.cmd_tx.send(ToupCmd::SetOption(
@@ -3511,20 +3504,20 @@ impl ViewerApp {
                             match c.kind {
                                 AdvKind::Bool => {
                                     let mut on = c.value != 0;
-                                    if widgets::styled_checkbox(ui, &mut on, "", &pal) {
+                                    if widgets::styled_checkbox(ui, &mut on, "", &pal).changed() {
                                         c.value = on as i32;
                                     }
                                 }
                                 AdvKind::Int { min, max } => {
                                     let mut v = c.value as f32;
-                                    ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                                        widgets::styled_slider_bare(ui, &mut v, min as f32..=max as f32, &pal);
+                                    ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                                        widgets::styled_slider_bare(ui, &mut v, min as f32..=max as f32, &pal).changed();
                                     });
                                     c.value = v.round() as i32;
-                                    ui.add_sized([value_w, 20.0], egui::DragValue::new(&mut c.value).range(min..=max));
+                                    widgets::value_box(ui, value_w, egui::DragValue::new(&mut c.value).range(min..=max), &pal);
                                 }
                                 AdvKind::Enum(variants) => {
-                                    widgets::combo_box(ui, c.label, "", &mut c.value, variants, &pal);
+                                    widgets::combo_box(ui, c.label, "", &mut c.value, variants, &pal).changed();
                                 }
                             }
                             if c.value != old {
@@ -3560,14 +3553,14 @@ impl ViewerApp {
 
                     let e = &mut controls.roi_edit;
                     ctrl_label(ui, label_w, "Offset");
-                    ui.add(egui::DragValue::new(&mut e.0).range(0..=full_w.saturating_sub(8)).speed(2).prefix("x "));
-                    ui.add(egui::DragValue::new(&mut e.1).range(0..=full_h.saturating_sub(8)).speed(2).prefix("y "));
+                    widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(&mut e.0).range(0..=full_w.saturating_sub(8)).speed(2).prefix("x "), &pal);
+                    widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(&mut e.1).range(0..=full_h.saturating_sub(8)).speed(2).prefix("y "), &pal);
                     ui.end_row();
 
                     ctrl_label(ui, label_w, "Size");
-                    ui.add(egui::DragValue::new(&mut e.2).range(8..=full_w).speed(2).prefix("w "));
-                    ui.add(egui::DragValue::new(&mut e.3).range(8..=full_h).speed(2).prefix("h "));
-                    if ui.button("Apply").on_hover_text("Set the sensor readout region (values rounded to even)").clicked() {
+                    widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(&mut e.2).range(8..=full_w).speed(2).prefix("w "), &pal);
+                    widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(&mut e.3).range(8..=full_h).speed(2).prefix("h "), &pal);
+                    if widgets::styled_button(ui, "Apply", &pal).on_hover_text("Set the sensor readout region (values rounded to even)").clicked() {
                         // SDK constraints: offsets/sizes even, minimum 8×8,
                         // region inside the frame.
                         e.0 = (e.0 & !1).min(full_w.saturating_sub(8));
@@ -3576,7 +3569,7 @@ impl ViewerApp {
                         e.3 = (e.3 & !1).clamp(8, full_h - e.1);
                         let _ = handle.cmd_tx.send(ToupCmd::SetRoi(e.0, e.1, e.2, e.3));
                     }
-                    if ui.button("Full Frame").clicked() {
+                    if widgets::styled_button(ui, "Full Frame", &pal).clicked() {
                         *e = (0, 0, full_w, full_h);
                         let _ = handle.cmd_tx.send(ToupCmd::SetRoi(0, 0, 0, 0));
                     }
@@ -3601,13 +3594,13 @@ impl ViewerApp {
                             let kind = c.kind;
                             ctrl_label(ui, label_w, kind.label());
                             let mut on = c.enabled;
-                            if widgets::styled_checkbox(ui, &mut on, "Apply", &pal) {
+                            if widgets::styled_checkbox(ui, &mut on, "Apply", &pal).changed() {
                                 c.enabled = on;
                                 let _ = handle.cmd_tx.send(ToupCmd::Correction(
                                     kind, CorrectionAction::Enable(on),
                                 ));
                             }
-                            if ui.button("Capture").on_hover_text(kind.capture_hint()).clicked() {
+                            if widgets::styled_button(ui, "Capture", &pal).on_hover_text(kind.capture_hint()).clicked() {
                                 let _ = log_tx.try_send(LogEntry::info(format!(
                                     "{}: {}", kind.label(), kind.capture_hint(),
                                 )));
@@ -3616,7 +3609,7 @@ impl ViewerApp {
                                 ));
                                 c.enabled = true; // a successful capture auto-applies
                             }
-                            if ui.button("Import…").clicked() {
+                            if widgets::styled_button(ui, "Import…", &pal).clicked() {
                                 if let Some(path) = rfd::FileDialog::new().pick_file() {
                                     let _ = handle.cmd_tx.send(ToupCmd::Correction(
                                         kind,
@@ -3625,7 +3618,7 @@ impl ViewerApp {
                                     c.enabled = true;
                                 }
                             }
-                            if ui.button("Export…").clicked() {
+                            if widgets::styled_button(ui, "Export…", &pal).clicked() {
                                 let default = format!(
                                     "{}.dat",
                                     kind.label().to_lowercase().replace(' ', "_")
@@ -3663,7 +3656,7 @@ impl ViewerApp {
                                 .map(|(i, s)| (i as u32, s.as_str()))
                                 .collect();
                             let mut sel = pos.min(fw.slots.saturating_sub(1));
-                            if widgets::combo_box(ui, "toup_wheel_pos", "", &mut sel, &opts, &pal) {
+                            if widgets::combo_box(ui, "toup_wheel_pos", "", &mut sel, &opts, &pal).changed() {
                                 let _ = handle.cmd_tx.send(ToupCmd::SetFilterPosition(sel));
                                 fw.position = None; // shows "moving" until telemetry updates
                             }
@@ -3675,7 +3668,7 @@ impl ViewerApp {
                             );
                         }
                     }
-                    if ui.button("Home").on_hover_text("Reset / re-home the wheel").clicked() {
+                    if widgets::styled_button(ui, "Home", &pal).on_hover_text("Reset / re-home the wheel").clicked() {
                         let _ = handle.cmd_tx.send(ToupCmd::ResetFilterWheel);
                         fw.position = None;
                     }
@@ -3698,12 +3691,10 @@ impl ViewerApp {
             .show(ui, |ui| {
                 egui::Grid::new("toup_st4").num_columns(2).spacing([6.0, 8.0]).show(ui, |ui| {
                     ctrl_label(ui, label_w, "Pulse Length");
-                    ui.add(
-                        egui::DragValue::new(&mut controls.guide_ms)
+                    widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(&mut controls.guide_ms)
                             .range(10..=10_000)
                             .speed(10)
-                            .suffix(" ms"),
-                    );
+                            .suffix(" ms"), &pal);
                     ui.end_row();
 
                     ctrl_label(ui, label_w, "Pulse");
@@ -3714,11 +3705,11 @@ impl ViewerApp {
                             ("E", GuideDirection::East),
                             ("W", GuideDirection::West),
                         ] {
-                            if ui.button(label).clicked() {
+                            if widgets::styled_button(ui, label, &pal).clicked() {
                                 let _ = handle.cmd_tx.send(ToupCmd::Guide(dir, controls.guide_ms));
                             }
                         }
-                        if ui.button("Stop").on_hover_text("Cancel any pulse in progress").clicked() {
+                        if widgets::styled_button(ui, "Stop", &pal).on_hover_text("Cancel any pulse in progress").clicked() {
                             let _ = handle.cmd_tx.send(ToupCmd::Guide(GuideDirection::Stop, 0));
                         }
                     });
@@ -3766,10 +3757,12 @@ impl ViewerApp {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.gev_filter)
+                    .min_size(egui::vec2(0.0, widgets::CONTROL_H))
+                    .align(egui::Align2::LEFT_CENTER)
                     .hint_text("Filter features…")
                     .desired_width(180.0),
             );
-            if !self.gev_filter.is_empty() && ui.small_button("✕").clicked() {
+            if !self.gev_filter.is_empty() && widgets::styled_button(ui, "✕", &pal).clicked() {
                 self.gev_filter.clear();
             }
         });
@@ -3830,7 +3823,13 @@ impl ViewerApp {
                                     let old = c.fvalue;
                                     let mut v = c.fvalue;
                                     let range = c.fmin..=c.fmax.max(c.fmin + 1.0);
-                                    ui.add(egui::Slider::new(&mut v, range).logarithmic(true));
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui(egui::vec2(120.0, widgets::CONTROL_H), |ui| {
+                                            widgets::styled_slider_f64(ui, &mut v, range.clone(), *range.start() > 0.0, &pal);
+                                        });
+                                        let speed = (v.abs() * 0.005).max(0.01);
+                                        widgets::value_box(ui, 72.0, egui::DragValue::new(&mut v).range(range.clone()).speed(speed), &pal);
+                                    });
                                     unit_lbl(ui);
                                     if (v - old).abs() > f64::EPSILON {
                                         c.fvalue = v;
@@ -3844,7 +3843,18 @@ impl ViewerApp {
                                 GevControlKind::Integer if enabled => {
                                     let old = c.value;
                                     let mut v = c.value;
-                                    ui.add(egui::Slider::new(&mut v, c.min..=c.max.max(c.min + 1)));
+                                    let range = c.min..=c.max.max(c.min + 1);
+                                    ui.horizontal(|ui| {
+                                        // The slider works in f64; only a real drag writes back, so
+                                        // values beyond 2^53 are not disturbed by the round trip.
+                                        let mut f = v as f64;
+                                        ui.allocate_ui(egui::vec2(120.0, widgets::CONTROL_H), |ui| {
+                                            if widgets::styled_slider_f64(ui, &mut f, *range.start() as f64..=*range.end() as f64, false, &pal).changed() {
+                                                v = (f.round() as i64).clamp(*range.start(), *range.end());
+                                            }
+                                        });
+                                        widgets::value_box(ui, 72.0, egui::DragValue::new(&mut v).range(range.clone()), &pal);
+                                    });
                                     unit_lbl(ui);
                                     if v != old {
                                         c.value = v;
@@ -3871,7 +3881,7 @@ impl ViewerApp {
                                             if k > 0 {
                                                 ui.label(egui::RichText::new(".").monospace());
                                             }
-                                            let r = ui.add(egui::DragValue::new(o).speed(1));
+                                            let r = widgets::value_box(ui, 36.0, egui::DragValue::new(o).speed(1), &pal);
                                             edited |= r.changed();
                                             active |= r.has_focus() || r.dragged();
                                         }
@@ -3921,17 +3931,12 @@ impl ViewerApp {
                                 GevControlKind::Enumeration(opts) if enabled => {
                                     let opts = opts.clone();
                                     let idx = c.value as usize;
-                                    let cur = opts.get(idx).cloned().unwrap_or_default();
                                     let mut pick: Option<(usize, String)> = None;
-                                    egui::ComboBox::from_id_salt(&c.name)
-                                        .selected_text(cur)
-                                        .show_ui(ui, |ui| {
-                                            for (i, o) in opts.iter().enumerate() {
-                                                if ui.selectable_label(i == idx, o).clicked() {
-                                                    pick = Some((i, o.clone()));
-                                                }
-                                            }
-                                        });
+                                    let labels: Vec<&str> = opts.iter().map(String::as_str).collect();
+                                    let sel = (idx < opts.len()).then_some(idx);
+                                    if let Some(i) = widgets::combo_box_dyn(ui, ("gev_enum", &c.name), sel, &labels, &pal) {
+                                        pick = Some((i, opts[i].clone()));
+                                    }
                                     ui.label("");
                                     if let Some((i, sym)) = pick {
                                         c.value = i as i64;
@@ -3945,7 +3950,7 @@ impl ViewerApp {
                                 }
                                 GevControlKind::Boolean if enabled => {
                                     let mut on = c.value != 0;
-                                    let resp = ui.add(egui::Checkbox::new(&mut on, ""));
+                                    let resp = widgets::styled_checkbox(ui, &mut on, "", &pal);
                                     ui.label("");
                                     if resp.changed() {
                                         c.value = on as i64;
@@ -3957,7 +3962,7 @@ impl ViewerApp {
                                     ui.label("");
                                 }
                                 GevControlKind::Command => {
-                                    if ui.button("Execute").clicked() {
+                                    if widgets::styled_button(ui, "Execute", &pal).clicked() {
                                         let _ = handle.cmd_tx.send(GevCmd::Execute(c.name.clone()));
                                     }
                                     ui.label("");
@@ -3986,10 +3991,12 @@ impl ViewerApp {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.indi_filter)
+                    .min_size(egui::vec2(0.0, widgets::CONTROL_H))
+                    .align(egui::Align2::LEFT_CENTER)
                     .hint_text("Filter properties…")
                     .desired_width(180.0),
             );
-            if !self.indi_filter.is_empty() && ui.small_button("✕").clicked() {
+            if !self.indi_filter.is_empty() && widgets::styled_button(ui, "✕", &pal).clicked() {
                 self.indi_filter.clear();
             }
         });
@@ -4015,15 +4022,13 @@ impl ViewerApp {
         }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Device").color(pal.text_secondary));
-            egui::ComboBox::from_id_salt("indi_device")
-                .selected_text(device.clone())
-                .show_ui(ui, |ui| {
-                    for d in &devices {
-                        if ui.selectable_label(*d == *device, d).clicked() {
-                            *device = d.clone();
-                        }
-                    }
-                });
+            {
+                let labels: Vec<&str> = devices.iter().map(String::as_str).collect();
+                let sel = devices.iter().position(|d| *d == *device);
+                if let Some(i) = widgets::combo_box_dyn(ui, "indi_device", sel, &labels, &pal) {
+                    *device = devices[i].clone();
+                }
+            }
             // Item names differ by dialect: INDI uses CONNECT/DISCONNECT,
             // INDIGO (protocol 2.0) CONNECTED/DISCONNECTED — read them from
             // the property definition instead of assuming.
@@ -4046,14 +4051,14 @@ impl ViewerApp {
             if connected {
                 ui.label(egui::RichText::new("● connected")
                     .color(pal.status_ok).small());
-                if ui.small_button("Disconnect").clicked() {
+                if widgets::styled_button(ui, "Disconnect", &pal).clicked() {
                     let _ = handle.cmd_tx.send(IndiCmd::SetSwitch {
                         device: device.clone(),
                         property: camera::indi::PROP_CONNECTION.to_string(),
                         values: vec![(on_item.into(), false), (off_item.into(), true)],
                     });
                 }
-            } else if ui.small_button("Connect").clicked() {
+            } else if widgets::styled_button(ui, "Connect", &pal).clicked() {
                 let _ = handle.cmd_tx.send(IndiCmd::Connect { device: device.clone() });
                 let _ = handle.cmd_tx.send(IndiCmd::EnableBlob {
                     device: device.clone(), mode: BlobMode::Also,
@@ -4066,14 +4071,14 @@ impl ViewerApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Exposure (s)").color(pal.text_secondary));
-            ui.add(egui::DragValue::new(exposure_s).speed(0.1).range(0.001..=3600.0));
+            widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(exposure_s).speed(0.1).range(0.001..=3600.0), &pal);
             if *live {
-                if ui.button("Stop Live").clicked() {
+                if widgets::styled_button(ui, "Stop Live", &pal).clicked() {
                     let _ = handle.cmd_tx.send(IndiCmd::StopLive);
                     *live = false;
                 }
             } else {
-                if ui.button("Single").clicked() {
+                if widgets::styled_button(ui, "Single", &pal).clicked() {
                     let _ = handle.cmd_tx.send(IndiCmd::EnableBlob {
                         device: device.clone(), mode: BlobMode::Also,
                     });
@@ -4081,7 +4086,7 @@ impl ViewerApp {
                         device: device.clone(), seconds: *exposure_s, live: false,
                     });
                 }
-                if ui.button("Live").clicked() {
+                if widgets::styled_button(ui, "Live", &pal).clicked() {
                     let _ = handle.cmd_tx.send(IndiCmd::EnableBlob {
                         device: device.clone(), mode: BlobMode::Also,
                     });
@@ -4176,7 +4181,7 @@ impl ViewerApp {
                 .num_columns(2).spacing([4.0, 4.0]).show(ui, |ui| {
                 ctrl_label(ui, label_w, "");
                 let mut on = cv.1 != 0;
-                if widgets::styled_checkbox(ui, &mut on, &caps.name, pal) {
+                if widgets::styled_checkbox(ui, &mut on, &caps.name, pal).changed() {
                     cv.1 = if on { 1 } else { 0 };
                 }
                 ui.end_row();
@@ -4189,12 +4194,12 @@ impl ViewerApp {
                 ctrl_label(ui, label_w, &caps.name);
                 // Slider
                 let mut v = cv.1 as f32;
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
                     if is_exposure {
                         let max_us = (caps.max_value as f32).min(10_000_000.0);
-                        widgets::styled_slider_log_bare(ui, &mut v, (caps.min_value as f32).max(1.0)..=max_us, pal);
+                        widgets::styled_slider_log_bare(ui, &mut v, (caps.min_value as f32).max(1.0)..=max_us, pal).changed();
                     } else {
-                        widgets::styled_slider_bare(ui, &mut v, caps.min_value as f32..=caps.max_value as f32, pal);
+                        widgets::styled_slider_bare(ui, &mut v, caps.min_value as f32..=caps.max_value as f32, pal).changed();
                     }
                 });
                 cv.1 = v.round() as i64;
@@ -4222,7 +4227,7 @@ impl ViewerApp {
                                 s.parse::<f64>().ok()
                             }
                         });
-                    ui.add_sized([value_w, 20.0], dv);
+                    widgets::value_box(ui, value_w, dv, pal);
                     cv.1 = v_us.round() as i64;
                 } else if caps.control_type == svbony::ControlType::TargetTemperature {
                     // SDK stores temperature in tenths of a °C.
@@ -4232,18 +4237,18 @@ impl ViewerApp {
                         .speed(0.1)
                         .fixed_decimals(1)
                         .suffix(" °C");
-                    ui.add_sized([value_w, 20.0], dv);
+                    widgets::value_box(ui, value_w, dv, pal);
                     cv.1 = (v_c * 10.0).round() as i64;
                 } else {
                     let dv = egui::DragValue::new(&mut cv.1)
                         .range(caps.min_value..=caps.max_value);
-                    ui.add_sized([value_w, 20.0], dv);
+                    widgets::value_box(ui, value_w, dv, pal);
                 }
                 // Auto checkbox
                 if caps.is_auto_supported {
-                    ui.allocate_ui(egui::vec2(auto_w, 20.0), |ui| {
+                    ui.allocate_ui(egui::vec2(auto_w, widgets::CONTROL_H), |ui| {
                         let mut auto = cv.2;
-                        if widgets::styled_checkbox(ui, &mut auto, "Auto", pal) { cv.2 = auto; }
+                        if widgets::styled_checkbox(ui, &mut auto, "Auto", pal).changed() { cv.2 = auto; }
                     });
                 }
                 ui.end_row();
@@ -4263,7 +4268,7 @@ impl ViewerApp {
             // Master switch for the whole pipeline: extraction and solving.
             let was_enabled = self.solve_enabled;
             widgets::tip(ui, "Run centroid extraction and plate solving on live frames.\nOff: frames skip the solver thread entirely, freeing the CPU; centroid and star overlays clear.", |ui| {
-                widgets::styled_checkbox(ui, &mut self.solve_enabled, "Solve", &pal);
+                widgets::styled_checkbox(ui, &mut self.solve_enabled, "Solve", &pal).changed();
             });
             if was_enabled && !self.solve_enabled {
                 // Nothing produced while off should linger: stale centroids
@@ -4280,13 +4285,13 @@ impl ViewerApp {
             }
             // Overlay switches live beside the pipeline that produces them.
             widgets::tip(ui, "Ellipses at extracted star centroids, cyan (faint) to yellow (bright)", |ui| {
-                widgets::styled_checkbox(ui, &mut self.show_centroids, "Centroids", &pal);
+                widgets::styled_checkbox(ui, &mut self.show_centroids, "Centroids", &pal).changed();
             });
             widgets::tip(ui, "Cross-hairs on centroids the plate solve matched to catalog stars", |ui| {
-                widgets::styled_checkbox(ui, &mut self.show_matched_stars, "Matched", &pal);
+                widgets::styled_checkbox(ui, &mut self.show_matched_stars, "Matched", &pal).changed();
             });
             widgets::tip(ui, "Labels for named bright stars in the solved field (needs Centroids and Matched)", |ui| {
-                widgets::styled_checkbox(ui, &mut self.show_star_names, "Names", &pal);
+                widgets::styled_checkbox(ui, &mut self.show_star_names, "Names", &pal).changed();
             });
             ui.separator();
 
@@ -4301,7 +4306,7 @@ impl ViewerApp {
                 ui.label(egui::RichText::new(format!("Loading star database… {:.0}s", load.started.elapsed().as_secs_f32()))
                     .color(pal.status_warn));
             } else if self.solver_db.is_none() {
-                if widgets::tip(ui, "Load a tetra3 pattern database (.bin)", |ui| widgets::styled_button(ui, "Load Database...", &pal)) {
+                if widgets::tip(ui, "Load a tetra3 pattern database (.bin)", |ui| widgets::styled_button(ui, "Load Database...", &pal).clicked()) {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Database", &["bin"])
                         .pick_file()
@@ -4312,14 +4317,14 @@ impl ViewerApp {
                 // Offer to build the default database from the bundled catalog.
                 if self.solver_catalog_path.is_some()
                     && widgets::tip(ui, "Generate the default 5–50° database from the bundled Gaia catalog (one time, cached)", |ui| {
-                        widgets::styled_button(ui, "Build default DB", &pal)
+                        widgets::styled_button(ui, "Build default DB", &pal).clicked()
                     })
                 {
                     self.start_solver_generation();
                 }
             } else {
                 ui.label(egui::RichText::new("DB").color(pal.status_ok));
-                if widgets::styled_button(ui, "Unload", &pal) {
+                if widgets::styled_button(ui, "Unload", &pal).clicked() {
                     self.solver_db = None;
                     self.last_solve = None;
                 }
@@ -4329,7 +4334,7 @@ impl ViewerApp {
 
             // Camera model
             if self.camera_model.is_none() {
-                if widgets::tip(ui, "Load a camera model (.bin): focal length and distortion from a prior calibration", |ui| widgets::styled_button(ui, "Load Calib...", &pal)) {
+                if widgets::tip(ui, "Load a camera model (.bin): focal length and distortion from a prior calibration", |ui| widgets::styled_button(ui, "Load Calib...", &pal).clicked()) {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Camera Model", &["bin"])
                         .pick_file()
@@ -4350,7 +4355,7 @@ impl ViewerApp {
                 }
             } else {
                 ui.label(egui::RichText::new("Cal").color(pal.status_ok));
-                if widgets::styled_button(ui, "Unload", &pal) {
+                if widgets::styled_button(ui, "Unload", &pal).clicked() {
                     self.camera_model = None;
                     self.camera_model_path = None;
                 }
@@ -4360,8 +4365,8 @@ impl ViewerApp {
 
             // FOV
             ui.label("FOV:");
-            ui.add(egui::DragValue::new(&mut self.fov_estimate_deg)
-                .range(1.0..=60.0).speed(0.5).suffix("°").fixed_decimals(1))
+            widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(&mut self.fov_estimate_deg)
+                .range(1.0..=60.0).speed(0.5).suffix("°").fixed_decimals(1), &pal)
                 .on_hover_text("Estimated horizontal field of view. Bounds the pattern search until the first solve locks, then tracks the solved value.");
 
             ui.separator();
@@ -4393,7 +4398,7 @@ impl ViewerApp {
 
             // Reset defaults (far right)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::tip(ui, "Restore every extraction parameter to its default.\nDouble-click a parameter's name to reset just that one.", |ui| widgets::styled_button(ui, "Reset", &pal)) {
+                if widgets::tip(ui, "Restore every extraction parameter to its default.\nDouble-click a parameter's name to reset just that one.", |ui| widgets::styled_button(ui, "Reset", &pal).clicked()) {
                     self.centroid_config = tetra3::CentroidExtractionConfig::default();
                 }
             });
@@ -4467,7 +4472,7 @@ impl ViewerApp {
         // rows, once each slider has written its value back).
         let reset_param: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
         let param_label = |ui: &mut egui::Ui, name: &'static str, value: &str| {
-            ui.allocate_ui(egui::vec2(label_w, 20.0), |ui| {
+            ui.allocate_ui(egui::vec2(label_w, widgets::CONTROL_H), |ui| {
                 ui.set_min_width(label_w);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -4486,16 +4491,16 @@ impl ViewerApp {
         ui.horizontal(|ui| {
             widgets::tip(ui, "Detection threshold in units of the local noise σ; higher keeps only brighter stars", |ui| {
                 param_label(ui, "Pix σ", &format!("{:.1}", self.centroid_config.sigma_threshold));
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                    widgets::styled_slider_bare(ui, &mut self.centroid_config.sigma_threshold, 1.0..=20.0, &pal);
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                    widgets::styled_slider_bare(ui, &mut self.centroid_config.sigma_threshold, 1.0..=20.0, &pal).changed();
                 });
             });
 
             let mut v = self.centroid_config.min_pixels as f32;
             widgets::tip(ui, "Smallest blob (in pixels) accepted as a star; rejects hot pixels", |ui| {
                 param_label(ui, "Min px", &format!("{}", self.centroid_config.min_pixels));
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                    widgets::styled_slider_bare(ui, &mut v, 1.0..=50.0, &pal);
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                    widgets::styled_slider_bare(ui, &mut v, 1.0..=50.0, &pal).changed();
                 });
             });
             self.centroid_config.min_pixels = v.round() as usize;
@@ -4503,8 +4508,8 @@ impl ViewerApp {
             let mut v = self.centroid_config.max_pixels as f32;
             widgets::tip(ui, "Largest blob accepted; rejects saturated stars, planets and glare (log-spaced slider)", |ui| {
                 param_label(ui, "Max px", &format!("{}", self.centroid_config.max_pixels));
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                    widgets::styled_slider_log_bare(ui, &mut v, 10.0..=100000.0, &pal);
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                    widgets::styled_slider_log_bare(ui, &mut v, 10.0..=100000.0, &pal).changed();
                 });
             });
             self.centroid_config.max_pixels = v as usize;
@@ -4516,8 +4521,8 @@ impl ViewerApp {
             let val = if self.centroid_config.max_centroids.is_none() { "all".into() } else { format!("{}", v.round() as usize) };
             widgets::tip(ui, "Keep only the N brightest centroids for solving; 0 = all", |ui| {
                 param_label(ui, "Max stars", &val);
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                    widgets::styled_slider_bare(ui, &mut v, 0.0..=500.0, &pal);
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                    widgets::styled_slider_bare(ui, &mut v, 0.0..=500.0, &pal).changed();
                 });
             });
             self.centroid_config.max_centroids = if (v as usize) == 0 { None } else { Some(v.round() as usize) };
@@ -4526,8 +4531,8 @@ impl ViewerApp {
             let val = if self.centroid_config.local_bg_block_size.is_none() { "global".into() } else { format!("{} px", v.round() as u32) };
             widgets::tip(ui, "Local background grid cell size in pixels; 0 = one global background level", |ui| {
                 param_label(ui, "BG cell", &val);
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                    widgets::styled_slider_bare(ui, &mut v, 0.0..=256.0, &pal);
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                    widgets::styled_slider_bare(ui, &mut v, 0.0..=256.0, &pal).changed();
                 });
             });
             self.centroid_config.local_bg_block_size = if (v as u32) == 0 { None } else { Some(v.round() as u32) };
@@ -4536,8 +4541,8 @@ impl ViewerApp {
             let val = if self.centroid_config.max_elongation.is_none() { "off".into() } else { format!("{:.1}", v) };
             widgets::tip(ui, "Reject blobs whose major/minor axis ratio exceeds this (trails, close doubles); below 0.5 = off", |ui| {
                 param_label(ui, "Max elong", &val);
-                ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                    widgets::styled_slider_bare(ui, &mut v, 0.0..=10.0, &pal);
+                ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                    widgets::styled_slider_bare(ui, &mut v, 0.0..=10.0, &pal).changed();
                 });
             });
             self.centroid_config.max_elongation = if v < 0.5 { None } else { Some(v) };
@@ -4552,8 +4557,8 @@ impl ViewerApp {
                 // The fast path has no matched filter — disable rather than hide,
                 // so the setting visibly survives round-trips through tracking mode.
                 ui.add_enabled_ui(!self.tracking_mode, |ui| {
-                    ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
-                        widgets::styled_slider_bare(ui, &mut v, 0.0..=5.0, &pal);
+                    ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
+                        widgets::styled_slider_bare(ui, &mut v, 0.0..=5.0, &pal).changed();
                     });
                 });
             });
@@ -4563,7 +4568,7 @@ impl ViewerApp {
 
             ui.add_space(12.0);
             widgets::tip(ui, "Single-pass fast extractor for frame-to-frame tracking: much faster, slightly less precise, no matched filter", |ui| {
-                widgets::styled_checkbox(ui, &mut self.tracking_mode, "Tracking mode", &pal);
+                widgets::styled_checkbox(ui, &mut self.tracking_mode, "Tracking mode", &pal).changed();
             });
             ui.label(
                 egui::RichText::new("single-pass fast extraction")
@@ -4658,16 +4663,16 @@ impl ViewerApp {
         // ── Top bar ─────────────────────────────────────────────────────────
         ui.horizontal(|ui| {
             if widgets::tip(ui, "Forget the trend and the best-so-far. Do this after a large focuser move or a filter change.", |ui| {
-                widgets::styled_button(ui, "Reset", &pal)
+                widgets::styled_button(ui, "Reset", &pal).clicked()
             }) {
                 self.focus_history.reset();
             }
             ui.separator();
             widgets::tip(ui, "Measure only stars inside the zoom ROI (draw one by dragging on the image). Off, or with no ROI drawn: the brightest stars anywhere in the frame.", |ui| {
-                widgets::styled_checkbox(ui, &mut self.focus_use_roi, "ROI only", &pal);
+                widgets::styled_checkbox(ui, &mut self.focus_use_roi, "ROI only", &pal).changed();
             });
             widgets::tip(ui, "Write each measured star's HFR next to it on the image. A gradient of values across the frame shows tilt or field curvature.", |ui| {
-                widgets::styled_checkbox(ui, &mut self.focus_show_labels, "Label stars", &pal);
+                widgets::styled_checkbox(ui, &mut self.focus_show_labels, "Label stars", &pal).changed();
             });
             ui.separator();
             widgets::tip(ui, "HFR: half flux radius of the brightest stars, smaller is better. Sharpness: whole-frame contrast, larger is better; useful far from focus when no stars are detected.", |ui| {
@@ -4677,7 +4682,7 @@ impl ViewerApp {
                         (FocusPlot::Sharpness, "Sharpness"),
                         #[cfg(has_focuser)]
                         (FocusPlot::VCurve, "V-curve"),
-                    ], &pal);
+                    ], &pal).changed();
             });
             ui.separator();
             // Pipeline state, so a silent readout explains itself.
@@ -4815,7 +4820,7 @@ impl ViewerApp {
                 let field = |ui: &mut egui::Ui, tip: &str, label: &str, dv: egui::DragValue<'_>| {
                     widgets::tip(ui, tip, |ui| {
                         ui.label(egui::RichText::new(label).color(pal.text_secondary));
-                        ui.add(dv);
+                        widgets::value_box(ui, widgets::VALUE_W, dv, &pal);
                     });
                 };
                 field(ui, "Focuser steps between sweep points. Aim for the HFR to roughly double from the centre to the ends of the sweep.", "Step",
@@ -4831,12 +4836,12 @@ impl ViewerApp {
             });
             ui.separator();
             if running {
-                if widgets::tip(ui, "Stop the run and return the focuser to where it started", |ui| widgets::styled_button(ui, "Abort", &pal)) {
+                if widgets::tip(ui, "Stop the run and return the focuser to where it started", |ui| widgets::styled_button(ui, "Abort", &pal).clicked()) {
                     abort = true;
                 }
             } else {
                 ui.add_enabled_ui(can_start, |ui| {
-                    if widgets::tip(ui, "Sweep the focuser through the range, fit the V-curve, and move to its minimum", |ui| widgets::primary_button(ui, "Start", &pal)) {
+                    if widgets::tip(ui, "Sweep the focuser through the range, fit the V-curve, and move to its minimum", |ui| widgets::primary_button(ui, "Start", &pal).clicked()) {
                         start = true;
                     }
                 });
@@ -4929,7 +4934,7 @@ impl ViewerApp {
         let pal = self.pal();
         // Showing the tab acknowledges everything in it.
         self.log_seen = self.log.len();
-        if widgets::styled_button(ui, "Clear", &pal) {
+        if widgets::styled_button(ui, "Clear", &pal).clicked() {
             self.log.clear();
         }
         ui.add_space(4.0);
@@ -5016,16 +5021,10 @@ fn indi_property_rows(
             .position(|el| matches!(el.value, IndiValue::Switch(true)));
         let cur = on_idx.map(|i| prop.elements[i].label.clone()).unwrap_or_default();
         if writable {
-            let mut pick: Option<usize> = None;
-            egui::ComboBox::from_id_salt(("indi_sw", &prop.device, &prop.name))
-                .selected_text(cur)
-                .show_ui(ui, |ui| {
-                    for (i, el) in prop.elements.iter().enumerate() {
-                        if ui.selectable_label(Some(i) == on_idx, &el.label).clicked() {
-                            pick = Some(i);
-                        }
-                    }
-                });
+            let pick = {
+                let labels: Vec<&str> = prop.elements.iter().map(|el| el.label.as_str()).collect();
+                widgets::combo_box_dyn(ui, ("indi_sw", &prop.device, &prop.name), on_idx, &labels, pal)
+            };
             if let Some(i) = pick {
                 for (j, el) in prop.elements.iter_mut().enumerate() {
                     el.value = IndiValue::Switch(i == j);
@@ -5077,7 +5076,7 @@ fn indi_property_rows(
                     };
                     let mut dv = egui::DragValue::new(value).speed(speed);
                     if *max > *min { dv = dv.range(*min..=*max); }
-                    let r = ui.add(dv);
+                    let r = widgets::value_box(ui, widgets::VALUE_W, dv, pal);
                     let mut dirty: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
                     dirty |= r.changed();
                     let active = r.dragged() || r.has_focus();
@@ -5093,7 +5092,7 @@ fn indi_property_rows(
             IndiValue::Switch(on) => {
                 if writable {
                     let mut v = *on;
-                    if ui.add(egui::Checkbox::new(&mut v, "")).changed() {
+                    if widgets::styled_checkbox(ui, &mut v, "", pal).changed() {
                         *on = v;
                         commit_switches = true;
                     }
@@ -5366,8 +5365,8 @@ impl eframe::App for ViewerApp {
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if widgets::styled_button(ui, "Build now", &pal) { build = true; }
-                        if widgets::styled_button(ui, "Later", &pal) { later = true; }
+                        if widgets::styled_button(ui, "Build now", &pal).clicked() { build = true; }
+                        if widgets::styled_button(ui, "Later", &pal).clicked() { later = true; }
                     });
                 });
             if build { self.start_solver_generation(); }
@@ -5621,7 +5620,7 @@ impl eframe::App for ViewerApp {
                     ui.separator();
                     let play_sc = ctx.format_shortcut(&SC_PLAY);
                     if self.capture_running {
-                        if ui.button(egui::RichText::new("\u{23F9}  Stop").size(14.0))
+                        if widgets::styled_button(ui, "\u{23F9}  Stop", &pal)
                             .on_hover_text(format!("Stop capture ({play_sc})"))
                             .clicked()
                         {
@@ -5634,7 +5633,7 @@ impl eframe::App for ViewerApp {
                         } else {
                             format!("Start capture from the selected source ({play_sc})")
                         },
-                        |ui| widgets::primary_button(ui, "\u{25B6}  Play", &pal),
+                        |ui| widgets::primary_button(ui, "\u{25B6}  Play", &pal).clicked(),
                     ) {
                         self.play_or_resume();
                     }
@@ -5661,7 +5660,7 @@ impl eframe::App for ViewerApp {
                             egui::Color32::from_rgba_unmultiplied(220, 40, 40, alpha),
                         );
                         let tip = format!("Stop recording ({})", ctx.format_shortcut(&SC_RECORD));
-                        if widgets::tip(ui, &tip, |ui| widgets::icon_button(ui, "\u{25A0}", rec_red, "Stop", &pal)) {
+                        if widgets::tip(ui, &tip, |ui| widgets::icon_button(ui, "\u{25A0}", rec_red, "Stop", &pal).clicked()) {
                             self.stop_recording();
                         }
                     } else {
@@ -5670,7 +5669,7 @@ impl eframe::App for ViewerApp {
                             Self::recordings_dir().display(),
                             ctx.format_shortcut(&SC_RECORD),
                         );
-                        if widgets::tip(ui, &tip, |ui| widgets::icon_button(ui, "\u{25CF}", rec_red, "Record", &pal)) {
+                        if widgets::tip(ui, &tip, |ui| widgets::icon_button(ui, "\u{25CF}", rec_red, "Record", &pal).clicked()) {
                             self.start_recording();
                         }
                     }
@@ -5688,13 +5687,13 @@ impl eframe::App for ViewerApp {
                             ui.separator();
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let fmt = |sc: &egui::KeyboardShortcut| ctx.format_shortcut(sc);
-                            if widgets::tip(ui, &format!("One image pixel per screen pixel ({})", fmt(&SC_ZOOM_ACTUAL)), |ui| widgets::styled_button(ui, "1:1", &pal)) {
+                            if widgets::tip(ui, &format!("One image pixel per screen pixel ({})", fmt(&SC_ZOOM_ACTUAL)), |ui| widgets::styled_button(ui, "1:1", &pal).clicked()) {
                                 self.image_viewer.zoom_actual();
                             }
-                            if widgets::tip(ui, &format!("Fit the whole frame in view ({}, or double-click the image)", fmt(&SC_ZOOM_FIT)), |ui| widgets::styled_button(ui, "Fit", &pal)) {
+                            if widgets::tip(ui, &format!("Fit the whole frame in view ({}, or double-click the image)", fmt(&SC_ZOOM_FIT)), |ui| widgets::styled_button(ui, "Fit", &pal).clicked()) {
                                 self.image_viewer.zoom_fit();
                             }
-                            if widgets::tip(ui, &format!("Zoom in ({}, or scroll over the image)", fmt(&SC_ZOOM_IN)), |ui| widgets::styled_button(ui, "+", &pal)) {
+                            if widgets::tip(ui, &format!("Zoom in ({}, or scroll over the image)", fmt(&SC_ZOOM_IN)), |ui| widgets::styled_button(ui, "+", &pal).clicked()) {
                                 self.image_viewer.zoom_by(imageview::ZOOM_STEP);
                             }
                             let pct = self.image_viewer.zoom_percent();
@@ -5702,7 +5701,7 @@ impl eframe::App for ViewerApp {
                             let color = if self.image_viewer.is_zoomed() { pal.text_primary } else { pal.text_secondary };
                             ui.add_sized([52.0, 18.0], egui::Label::new(egui::RichText::new(pct_text).monospace().size(12.0).color(color)))
                                 .on_hover_text("Display scale: 100% is one image pixel per screen pixel.\nDrag the image to pan when zoomed in.");
-                            if widgets::tip(ui, &format!("Zoom out ({})", fmt(&SC_ZOOM_OUT)), |ui| widgets::styled_button(ui, "\u{2212}", &pal)) {
+                            if widgets::tip(ui, &format!("Zoom out ({})", fmt(&SC_ZOOM_OUT)), |ui| widgets::styled_button(ui, "\u{2212}", &pal).clicked()) {
                                 self.image_viewer.zoom_by(1.0 / imageview::ZOOM_STEP);
                             }
                         }
@@ -5929,7 +5928,7 @@ impl eframe::App for ViewerApp {
                     };
                     ui.label(egui::RichText::new(hint).size(13.0).color(pal2.text_secondary));
                     ui.add_space(18.0);
-                    if !dialog_pending && widgets::primary_button(ui, "Open FITS\u{2026}", &pal2) {
+                    if !dialog_pending && widgets::primary_button(ui, "Open FITS\u{2026}", &pal2).clicked() {
                         open = true;
                     }
                     ui.add_space(12.0);
@@ -6289,13 +6288,13 @@ impl ViewerApp {
                             } else if opts.is_empty() {
                                 ui.label(egui::RichText::new("No EAF found").color(pal.text_secondary));
                             } else {
-                                widgets::combo_box(ui, "eaf_pick", "", &mut self.eaf_selected, &opts, &pal);
-                                if widgets::tip(ui, "Open the selected focuser", |ui| widgets::styled_button(ui, "Open", &pal)) {
+                                widgets::combo_box(ui, "eaf_pick", "", &mut self.eaf_selected, &opts, &pal).changed();
+                                if widgets::tip(ui, "Open the selected focuser", |ui| widgets::styled_button(ui, "Open", &pal).clicked()) {
                                     action = Some(FocuserUiAction::Connect(self.eaf_selected));
                                 }
                             }
                             ui.add_enabled_ui(!scanning, |ui| {
-                                if widgets::tip(ui, "Scan USB again for EAF focusers", |ui| widgets::styled_button(ui, "Refresh", &pal)) {
+                                if widgets::tip(ui, "Scan USB again for EAF focusers", |ui| widgets::styled_button(ui, "Refresh", &pal).clicked()) {
                                     action = Some(FocuserUiAction::Refresh);
                                 }
                             });
@@ -6329,12 +6328,12 @@ impl ViewerApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.set_width(label_w); ui.label("Target"); });
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut f.target).range(0..=max_step).speed(10));
-                            if widgets::tip(ui, "Move to the target position", |ui| widgets::styled_button(ui, "Move", &pal)) {
+                            widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(&mut f.target).range(0..=max_step).speed(10), &pal);
+                            if widgets::tip(ui, "Move to the target position", |ui| widgets::styled_button(ui, "Move", &pal).clicked()) {
                                 let t = f.target;
                                 f.move_to(t);
                             }
-                            if widgets::tip(ui, "Stop the focuser where it is", |ui| widgets::styled_button(ui, "Halt", &pal)) {
+                            if widgets::tip(ui, "Stop the focuser where it is", |ui| widgets::styled_button(ui, "Halt", &pal).clicked()) {
                                 f.halt();
                             }
                         });
@@ -6342,15 +6341,15 @@ impl ViewerApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.set_width(label_w); ui.label("Jog"); });
                         ui.horizontal(|ui| {
-                            if widgets::tip(ui, "Step inward by the jog size", |ui| widgets::styled_button(ui, "\u{2212}", &pal)) {
+                            if widgets::tip(ui, "Step inward by the jog size", |ui| widgets::styled_button(ui, "\u{2212}", &pal).clicked()) {
                                 let t = (f.position - f.jog).max(0);
                                 f.target = t;
                                 f.move_to(t);
                             }
                             widgets::tip(ui, "Jog size, steps", |ui| {
-                                ui.add(egui::DragValue::new(&mut f.jog).range(1..=max_step).speed(5));
+                                widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(&mut f.jog).range(1..=max_step).speed(5), &pal);
                             });
-                            if widgets::tip(ui, "Step outward by the jog size", |ui| widgets::styled_button(ui, "+", &pal)) {
+                            if widgets::tip(ui, "Step outward by the jog size", |ui| widgets::styled_button(ui, "+", &pal).clicked()) {
                                 let t = (f.position + f.jog).min(max_step);
                                 f.target = t;
                                 f.move_to(t);
@@ -6360,7 +6359,7 @@ impl ViewerApp {
                     });
                     if !f.is_camera_bound() {
                         ui.add_space(4.0);
-                        if widgets::tip(ui, "Close the focuser", |ui| widgets::styled_button(ui, "Disconnect", &pal)) {
+                        if widgets::tip(ui, "Close the focuser", |ui| widgets::styled_button(ui, "Disconnect", &pal).clicked()) {
                             action = Some(FocuserUiAction::Disconnect);
                         }
                     }
@@ -6512,7 +6511,7 @@ impl ViewerApp {
                             );
                             let submitted =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if widgets::styled_button(ui, "Connect", &pal) || submitted {
+                            if widgets::styled_button(ui, "Connect", &pal).clicked() || submitted {
                                 match (spec.make_source)(input) {
                                     Ok(src) => connect = Some(src),
                                     Err(e) => manual_err = Some(e),
@@ -6525,13 +6524,13 @@ impl ViewerApp {
                 ui.add_space(2.0);
                 connect_group_header(ui, "Files", &pal);
                 let dialog_pending = self.pending_fits_path.is_some();
-                if !dialog_pending && widgets::styled_button(ui, "Open FITS\u{2026}", &pal) {
+                if !dialog_pending && widgets::styled_button(ui, "Open FITS\u{2026}", &pal).clicked() {
                     open_fits = true;
                 }
 
                 ui.add_space(6.0);
                 ui.separator();
-                if widgets::styled_button(ui, "\u{27F3} Refresh", &pal) {
+                if widgets::styled_button(ui, "\u{27F3} Refresh", &pal).clicked() {
                     refresh = true;
                 }
             });
@@ -6814,14 +6813,14 @@ fn menu_radio(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
 
 fn snap_floor(v: f32, step: f32) -> f32 { (v / step).floor() * step }
 
-/// Step-line points for the histogram bins overlapping `[lo, hi]`.
+/// Curve points, one per drawn bin, for the histogram bins overlapping `[lo, hi]`.
 ///
 /// The stored histogram has `histogram::NUM_BINS` bins over its full range;
-/// bins are merged `k` at a time so the curve carries about 300 steps across
+/// bins are merged `k` at a time so the curve carries about 300 points across
 /// the visible window whatever the zoom. Merged y values are summed counts,
-/// so the y scale is per drawn step, not per stored bin.
-fn hist_step_line(h: &histogram::Histogram, lo: f64, hi: f64, log_y: bool) -> Vec<[f64; 2]> {
-    const TARGET_STEPS: usize = 300;
+/// so the y scale is per drawn point, not per stored bin.
+fn hist_line(h: &histogram::Histogram, lo: f64, hi: f64, log_y: bool) -> Vec<[f64; 2]> {
+    const TARGET_POINTS: usize = 300;
     let n = h.counts.len();
     if n == 0 || h.edges.len() != n + 1 { return Vec::new(); }
     let e0 = h.edges[0] as f64;
@@ -6829,15 +6828,17 @@ fn hist_step_line(h: &histogram::Histogram, lo: f64, hi: f64, log_y: bool) -> Ve
     if !(bw > 0.0) { return Vec::new(); }
     let first = (((lo - e0) / bw).floor().max(0.0) as usize).min(n - 1);
     let last = (((hi - e0) / bw).ceil().max(0.0) as usize).min(n).max(first + 1);
-    let k = ((last - first) / TARGET_STEPS).max(1);
-    let mut pts = Vec::with_capacity(2 * (last - first) / k + 2);
+    let k = ((last - first) / TARGET_POINTS).max(1);
+    let mut pts = Vec::with_capacity((last - first) / k + 1);
     let mut i = first;
     while i < last {
         let j = (i + k).min(last);
         let c: u64 = h.counts[i..j].iter().sum();
         let y = if log_y { (c as f64 + 1.0).log10() } else { c as f64 };
-        pts.push([e0 + i as f64 * bw, y]);
-        pts.push([e0 + j as f64 * bw, y]);
+        // One point at the bin centre. Drawing each bin as a flat step turns a
+        // steep flank into a fine staircase, which reads as an outline as
+        // thick as a step is wide.
+        pts.push([e0 + (i + j) as f64 * 0.5 * bw, y]);
         i = j;
     }
     pts

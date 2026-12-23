@@ -1,10 +1,9 @@
 use eframe::egui;
-use super::Palette;
+use super::{focus_ring, Palette, CONTROL_H};
 
 /// A contemporary styled checkbox with rounded toggle look.
-pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, pal: &Palette) -> bool {
-    let old = *checked;
-    let height = 20.0;
+pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, pal: &Palette) -> egui::Response {
+    let height = CONTROL_H;
     let box_size = 18.0;
     let r = egui::CornerRadius::same(6);
     let font = egui::FontId::proportional(13.0);
@@ -12,14 +11,18 @@ pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, pal: 
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.text_primary);
     let total_width = box_size + 8.0 + galley.size().x;
 
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, mut response) = ui.allocate_exact_size(
         egui::vec2(total_width, height),
         egui::Sense::click(),
     );
 
     if response.clicked() {
         *checked = !*checked;
+        response.mark_changed();
     }
+    let enabled = ui.is_enabled();
+    let on = *checked;
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
 
     let painter = ui.painter();
     let hovered = response.hovered();
@@ -29,8 +32,9 @@ pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, pal: 
         egui::vec2(box_size, box_size),
     );
 
+    focus_ring(painter, &response, box_rect, r, pal);
     if *checked {
-        painter.rect_filled(box_rect, r, pal.accent);
+        painter.rect_filled(box_rect, r, if enabled { pal.accent } else { pal.border });
         painter.hline(
             egui::Rangef::new(box_rect.min.x + 2.0, box_rect.max.x - 2.0),
             box_rect.min.y + 1.0,
@@ -59,7 +63,7 @@ pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, pal: 
         );
     }
 
-    let text_color = if hovered { pal.accent } else { pal.text_primary };
+    let text_color = if !enabled { pal.text_secondary } else if hovered { pal.accent } else { pal.text_primary };
     painter.text(
         egui::pos2(box_rect.max.x + 8.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -68,5 +72,5 @@ pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, pal: 
         text_color,
     );
 
-    *checked != old
+    response
 }

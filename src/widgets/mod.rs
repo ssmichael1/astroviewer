@@ -6,9 +6,10 @@ mod themes;
 
 pub use button::{icon_button, primary_button, styled_button};
 pub use checkbox::styled_checkbox;
-pub use combo_box::combo_box;
 #[allow(unused_imports)]
-pub use slider::{styled_slider, styled_slider_bare, styled_slider_log, styled_slider_log_bare, styled_slider_log_f, styled_slider_u32};
+pub use combo_box::{combo_box, combo_box_dyn};
+#[allow(unused_imports)]
+pub use slider::{styled_slider, styled_slider_bare, styled_slider_f64, styled_slider_log, styled_slider_log_bare, styled_slider_log_f, styled_slider_u32};
 
 use eframe::egui;
 
@@ -155,12 +156,61 @@ pub const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(107, 114, 128)
 #[allow(dead_code)]
 pub const BG_SURFACE: egui::Color32 = egui::Color32::from_rgb(249, 250, 251);
 
+/// Height shared by every interactive control (buttons, combo boxes, value
+/// boxes, and the rows of checkboxes and sliders), so a row mixing them lines up.
+pub const CONTROL_H: f32 = 24.0;
+
+/// Keyboard-focus ring: an accent outline just outside `rect`, drawn only
+/// while `response` holds focus.
+pub(crate) fn focus_ring(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    rect: egui::Rect,
+    radius: egui::CornerRadius,
+    pal: &Palette,
+) {
+    if response.has_focus() {
+        painter.rect_stroke(rect, radius, egui::Stroke::new(1.5, pal.accent), egui::StrokeKind::Outside);
+    }
+}
+
+/// A numeric entry box: an `egui::DragValue` in the same frame as the combo
+/// box, `CONTROL_H` tall and at least `width` wide. Drag to scrub, click to type.
+pub fn value_box(ui: &mut egui::Ui, width: f32, dv: egui::DragValue<'_>, pal: &Palette) -> egui::Response {
+    ui.scope(|ui| {
+        let s = ui.style_mut();
+        s.spacing.interact_size = egui::vec2(width, CONTROL_H);
+        s.spacing.button_padding = egui::vec2(8.0, 2.0);
+        // The box is a button at rest and a text field while typing: give both
+        // the combo frame, and no hover growth so neighbours stay put.
+        s.visuals.extreme_bg_color = pal.combo_bg;
+        let w = &mut s.visuals.widgets;
+        for (v, fill, stroke) in [
+            (&mut w.inactive, pal.combo_bg, pal.combo_border),
+            (&mut w.hovered, pal.combo_hover_bg, pal.border_hover),
+            (&mut w.active, pal.combo_hover_bg, pal.combo_border_open),
+        ] {
+            v.weak_bg_fill = fill;
+            v.bg_fill = fill;
+            v.bg_stroke = egui::Stroke::new(1.0, stroke);
+            v.corner_radius = egui::CornerRadius::same(6);
+            v.expansion = 0.0;
+        }
+        ui.add(dv)
+    })
+    .inner
+}
+
+/// Default width of a [`value_box`].
+pub const VALUE_W: f32 = 56.0;
+
 /// Attach a hover tooltip to whatever `add_contents` draws.
 ///
-/// The styled widgets return `bool` rather than a `Response`, so the tooltip
-/// hangs off the enclosing scope instead: egui hit-tests the scope's rect as
-/// containing the pointer whenever one of its children does, and a child with
-/// its own tooltip still wins (first tooltip per layer is kept).
+/// For a group of widgets (a labelled row, say). A single styled widget
+/// returns its `Response`, which takes `on_hover_text` directly. egui
+/// hit-tests the scope's rect as containing the pointer whenever one of its
+/// children does, and a child with its own tooltip still wins (first tooltip
+/// per layer is kept).
 pub fn tip<R>(ui: &mut eframe::egui::Ui, text: &str, add_contents: impl FnOnce(&mut eframe::egui::Ui) -> R) -> R {
     let inner = ui.scope(add_contents);
     inner.response.on_hover_text(text);

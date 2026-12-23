@@ -315,7 +315,20 @@ pub struct ImageViewer {
     /// ROI drag state
     roi_start: Option<Pos2>,
     pub roi_rect: Option<[u32; 4]>,
+    /// Magnification relative to fit-to-view (1 = the whole frame fits).
+    zoom: f32,
+    /// Frame position at the centre of the view, as fractions of its size.
+    center: Vec2,
+    /// Screen pixels per frame pixel at `zoom == 1`, from the last `show`.
+    fit_scale: f32,
+    /// Largest useful `zoom` (one frame pixel = [`MAX_POINTS_PER_PIXEL`]).
+    max_zoom: f32,
 }
+
+/// Zoom limit: one frame pixel drawn this many points wide.
+const MAX_POINTS_PER_PIXEL: f32 = 64.0;
+/// Zoom factor of one `+`/`-` step.
+pub const ZOOM_STEP: f32 = 1.5;
 
 impl ImageViewer {
     pub fn new() -> Self {
@@ -327,7 +340,45 @@ impl ImageViewer {
             lut_shading: None,
             roi_start: None,
             roi_rect: None,
+            zoom: 1.0,
+            center: Vec2::splat(0.5),
+            fit_scale: 1.0,
+            max_zoom: 1.0,
         }
+    }
+
+    /// Show the whole frame.
+    pub fn zoom_fit(&mut self) {
+        self.zoom = 1.0;
+        self.center = Vec2::splat(0.5);
+    }
+
+    /// Multiply the magnification by `factor`, about the centre of the view.
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(1.0, self.max_zoom.max(1.0));
+        self.clamp_center();
+    }
+
+    /// One frame pixel per screen pixel (or fit, if that already shows more).
+    pub fn zoom_actual(&mut self) {
+        self.zoom = (1.0 / self.fit_scale.max(1e-6)).clamp(1.0, self.max_zoom.max(1.0));
+        self.clamp_center();
+    }
+
+    /// Screen pixels per frame pixel, as a percentage (100 = 1:1).
+    pub fn zoom_percent(&self) -> f32 {
+        self.fit_scale * self.zoom * 100.0
+    }
+
+    /// Whether the view is magnified past fit.
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom > 1.0
+    }
+
+    /// Keep the frame covering the view: no panning past its edges.
+    fn clamp_center(&mut self) {
+        let half = 0.5 / self.zoom.max(1.0);
+        self.center = self.center.clamp(Vec2::splat(half), Vec2::splat(1.0 - half));
     }
 
     /// Render the image widget. `mono_data` is row-major pixel values;
@@ -371,8 +422,49 @@ impl ImageViewer {
             (image_area_w, image_area_w / aspect)
         };
 
-        let top_left = ui.cursor().min + Vec2::new(axis_margin_left, 0.0);
-        let image_rect = Rect::from_min_size(top_left, Vec2::new(display_w, display_h));
+        // The view: the fit rectangle, centred in the space left after the
+        // axis and colorbar margins. Zooming magnifies the frame inside it.
+        let origin = ui.cursor().min;
+        let top_left = origin
+            + Vec2::new(axis_margin_left, 0.0)
+            + Vec2::new((image_area_w - display_w) * 0.5, (image_area_h - display_h) * 0.5);
+        let view_size = Vec2::new(display_w, display_h);
+        let view_rect = Rect::from_min_size(top_left, view_size);
+        self.fit_scale = display_w * ui.ctx().pixels_per_point() / width as f32;
+        self.max_zoom = (MAX_POINTS_PER_PIXEL * width as f32 / display_w).max(1.0);
+        self.zoom = self.zoom.clamp(1.0, self.max_zoom);
+
+        // Zoom and pan: scroll or pinch zooms about the cursor, left-drag
+        // pans, double-click returns to fit. Handled before layout so this
+        // frame is already drawn at the new magnification.
+        let resp = ui.allocate_rect(view_rect, Sense::click_and_drag());
+        if let Some(pos) = resp.hover_pos() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let factor = pinch * (scroll * 0.004).exp();
+            if factor != 1.0 {
+                let off = (pos - view_rect.center()) / view_size;
+                let anchor = self.center + off / self.zoom;
+                self.zoom = (self.zoom * factor).clamp(1.0, self.max_zoom);
+                self.center = anchor - off / self.zoom;
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) && self.zoom > 1.0 {
+            self.center -= resp.drag_delta() / (view_size * self.zoom);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if resp.double_clicked_by(egui::PointerButton::Primary) {
+            self.zoom_fit();
+        }
+        self.clamp_center();
+
+        // The whole frame's rectangle on screen; it extends past `view_rect`
+        // when zoomed and is clipped to it.
+        let image_rect = Rect::from_center_size(
+            view_rect.center() + (Vec2::splat(0.5) - self.center) * view_size * self.zoom,
+            view_size * self.zoom,
+        );
+        let (display_w, display_h) = (image_rect.width(), image_rect.height());
+        let clipped = ui.painter().with_clip_rect(view_rect.intersect(ui.clip_rect()));
 
         // Recolor and re-upload only when the frame, display params or bin
         // factor changed. The bin factor follows the drawn size in physical
@@ -407,13 +499,12 @@ impl ImageViewer {
 
         // Draw axes
         if params.show_axes {
-            self.draw_axes(ui, image_rect, width, height, params);
+            self.draw_axes(ui, view_rect, image_rect, width, height, params);
         }
 
         // Draw the image with full interaction sense (hover + drag)
         if let Some(tex) = &self.texture {
-            let resp = ui.allocate_rect(image_rect, Sense::click_and_drag());
-            ui.painter().image(
+            clipped.image(
                 tex.id(),
                 image_rect,
                 Rect::from_min_max(Pos2::new(0.0, 0.0), uv_max),
@@ -470,7 +561,7 @@ impl ImageViewer {
                     to_screen(roi[0], roi[1]),
                     to_screen(roi[2], roi[3]),
                 );
-                ui.painter().rect_stroke(
+                clipped.rect_stroke(
                     roi_screen,
                     0.0,
                     Stroke::new(2.0, Color32::YELLOW),
@@ -480,8 +571,8 @@ impl ImageViewer {
 
             // Draw active drag rectangle
             if let (Some(start), Some(current)) = (self.roi_start, ui.input(|i| i.pointer.hover_pos())) {
-                let drag_rect = Rect::from_two_pos(start, current).intersect(image_rect);
-                ui.painter().rect_stroke(
+                let drag_rect = Rect::from_two_pos(start, current).intersect(view_rect);
+                clipped.rect_stroke(
                     drag_rect,
                     0.0,
                     Stroke::new(1.0, params.roi_color),
@@ -511,23 +602,16 @@ impl ImageViewer {
                 if let OverlayItem::Centroid { mass, .. } = item { Some(*mass) } else { None }
             }).fold(0.0_f32, f32::max);
 
-            overlays::draw_overlays(ui.painter(), overlay_items, to_screen, scale_x, max_mass, 1.0, &params.overlay_colors);
+            overlays::draw_overlays(&clipped, overlay_items, to_screen, scale_x, max_mass, 1.0, &params.overlay_colors);
         }
 
         // Draw colorbar
         if params.show_colorbar {
-            self.draw_colorbar(ui, image_rect, params, colormap);
+            self.draw_colorbar(ui, view_rect, params, colormap);
         }
 
         // Advance cursor past the whole area we used
-        let total_rect = Rect::from_min_size(
-            ui.cursor().min,
-            Vec2::new(
-                axis_margin_left + display_w + colorbar_width,
-                display_h + axis_margin_bottom,
-            ),
-        );
-        ui.allocate_rect(total_rect, Sense::hover());
+        ui.allocate_rect(Rect::from_min_size(origin, available), Sense::hover());
 
         response
     }
@@ -616,7 +700,10 @@ impl ImageViewer {
         }
     }
 
-    fn draw_axes(&self, ui: &mut egui::Ui, image_rect: Rect, width: u32, height: u32, params: &DisplayParams) {
+    /// Axes along the left and bottom of `view`, labelled in frame pixels.
+    /// `image` is the whole frame's on-screen rectangle, so when zoomed the
+    /// ticks cover just the visible span.
+    fn draw_axes(&self, ui: &mut egui::Ui, view: Rect, image: Rect, width: u32, height: u32, params: &DisplayParams) {
         let painter = ui.painter();
         let stroke = Stroke::new(1.0, params.axes_stroke_color);
         let text_color = params.axes_text_color;
@@ -624,26 +711,29 @@ impl ImageViewer {
 
         // Ticks at round pixel coordinates (multiples of 1/2/5 × 10ⁿ), spaced
         // roughly 80 screen px apart, rather than at fixed fractions of the
-        // edge that land on values like 1228 and 2457.
-        let ticks = |extent: u32, screen_len: f32| -> (Vec<u32>, f32) {
-            let target = (screen_len / 80.0).clamp(2.0, 12.0);
-            let step = nice_step(extent as f32, target).max(1.0);
+        // edge that land on values like 1228 and 2457. Returns (pixel, screen
+        // position) pairs for the span of the frame visible in the view.
+        let ticks = |extent: u32, img_min: f32, img_len: f32, view_min: f32, view_len: f32| -> Vec<(u32, f32)> {
+            let per_px = img_len / extent as f32;
+            let lo = ((view_min - img_min) / per_px).max(0.0);
+            let hi = ((view_min + view_len - img_min) / per_px).min(extent as f32);
+            let target = (view_len / 80.0).clamp(2.0, 12.0);
+            let step = nice_step((hi - lo).max(1.0), target).max(1.0);
             let mut v = Vec::new();
-            let mut k = 0.0f32;
-            while k * step <= extent as f32 {
-                v.push((k * step) as u32);
+            let mut k = (lo / step).ceil();
+            while k * step <= hi + 1e-3 {
+                let px = k * step;
+                v.push((px as u32, img_min + px * per_px));
                 k += 1.0;
             }
-            (v, step)
+            v
         };
 
         // Y-axis (left side)
-        let (y_ticks, _) = ticks(height, image_rect.height());
-        for &pixel_val in &y_ticks {
-            let y = image_rect.min.y + pixel_val as f32 / height as f32 * image_rect.height();
-            painter.line_segment([Pos2::new(image_rect.min.x - 5.0, y), Pos2::new(image_rect.min.x, y)], stroke);
+        for (pixel_val, y) in ticks(height, image.min.y, image.height(), view.min.y, view.height()) {
+            painter.line_segment([Pos2::new(view.min.x - 5.0, y), Pos2::new(view.min.x, y)], stroke);
             painter.text(
-                Pos2::new(image_rect.min.x - 8.0, y),
+                Pos2::new(view.min.x - 8.0, y),
                 egui::Align2::RIGHT_CENTER,
                 format!("{}", pixel_val),
                 font.clone(),
@@ -652,12 +742,10 @@ impl ImageViewer {
         }
 
         // X-axis (bottom)
-        let (x_ticks, _) = ticks(width, image_rect.width());
-        for &pixel_val in &x_ticks {
-            let x = image_rect.min.x + pixel_val as f32 / width as f32 * image_rect.width();
-            painter.line_segment([Pos2::new(x, image_rect.max.y), Pos2::new(x, image_rect.max.y + 5.0)], stroke);
+        for (pixel_val, x) in ticks(width, image.min.x, image.width(), view.min.x, view.width()) {
+            painter.line_segment([Pos2::new(x, view.max.y), Pos2::new(x, view.max.y + 5.0)], stroke);
             painter.text(
-                Pos2::new(x, image_rect.max.y + 8.0),
+                Pos2::new(x, view.max.y + 8.0),
                 egui::Align2::CENTER_TOP,
                 format!("{}", pixel_val),
                 font.clone(),
@@ -666,8 +754,8 @@ impl ImageViewer {
         }
 
         // Axis lines
-        painter.line_segment([image_rect.left_bottom(), image_rect.left_top()], stroke);
-        painter.line_segment([image_rect.left_bottom(), image_rect.right_bottom()], stroke);
+        painter.line_segment([view.left_bottom(), view.left_top()], stroke);
+        painter.line_segment([view.left_bottom(), view.right_bottom()], stroke);
     }
 
     fn draw_colorbar(
@@ -717,8 +805,10 @@ impl ImageViewer {
         let y_of = |v: f32| bar_top + (1.0 - map.t(v)) * bar_height;
 
         // Ends first, then progressively finer round values wherever they fit
-        // without crowding a label already placed.
-        const MIN_GAP: f32 = 16.0;
+        // without crowding a label already placed. The gap is about three
+        // text lines, so the bar reads as a scale rather than a column of
+        // numbers.
+        const MIN_GAP: f32 = 40.0;
         let mut labels: Vec<(f32, String)> = vec![
             (y_of(vmin), fmt_tick(vmin, 1.0)),
             (y_of(vmax), fmt_tick(vmax, 1.0)),

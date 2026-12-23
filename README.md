@@ -124,9 +124,15 @@ is a headless version of the same pipeline with per-packet counters.
   per-channel R/G/B curves for color sensors streaming RAW.
 - **Background subtraction:** percentile-based temporal background for
   multi-frame FITS.
-- **Zoom:** right-click-drag a rectangle on the image to open a zoom window
-  (close with Esc or X, or draw a new rectangle; a stray left click leaves
-  it alone).
+- **Zoom and pan:** scroll or pinch over the image to zoom at the cursor,
+  drag to pan, double-click to fit. The toolbar shows the scale (100% is one
+  image pixel per screen pixel) with `−` / `+` / Fit / 1:1 buttons.
+- **Zoom window:** right-click-drag a rectangle on the image to open a
+  separate zoom window (close with Esc or X, or draw a new rectangle).
+- **Cursor readout:** pixel coordinates and value in the status bar, plus
+  RA/Dec once a plate solve is locked.
+- **FITS playback:** frame scrubber, single-step and pause in the Camera
+  section; Stop pauses the file in place and Play resumes it.
 - **Manual scale:** sliders plus exact numeric entry for the min and max.
 - **Overlays:** colorbar, pixel axes, hover pixel readout.
 
@@ -180,8 +186,11 @@ or after a size change the solve has not caught up with, are written without it.
 ## Odds and ends
 
 - **Themes:** Dark, Light, and Night (deep-red night vision) via the Theme menu.
-- **Keyboard:** `S` toggles the side panel, `B` the bottom panel; `Esc`
-  closes the zoom window or Connect dialog.
+- **Keyboard:** `Space` play/stop, `⌘R` record, `⌘O` open FITS, `⌘K`
+  connect; `+` / `-` zoom, `F` fit, `1` actual pixels; `M` next colormap,
+  `D` next scale mode, `A` axes, `C` colorbar; `,` / `.` step a FITS file
+  one frame; `S` toggles the side panel, `B` the bottom panel; `Esc` closes
+  the zoom window or Connect dialog. The menus show each shortcut.
 - **Remembered between runs:** theme, colormap, scale mode, transfer, gamma,
   the axes and colorbar toggles, panel visibility and sizes, the active
   bottom tab, and the window size and position (`ui.json` in the config

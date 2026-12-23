@@ -32,7 +32,7 @@ use eframe::egui;
 #[cfg(any(feature = "svbony", feature = "toupcam"))]
 use image::DynamicImage;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
@@ -143,6 +143,23 @@ struct ZoomKey {
     asinh_offset: f32,
     transfer: imageview::TransferFn,
     colormap: ColormapKind,
+}
+
+/// Transport state shared with the FITS playback thread: the UI pauses,
+/// seeks and steps through it; the thread reports the frame it last sent.
+struct FitsPlayback {
+    paused: AtomicBool,
+    /// Frame index to jump to, or -1. Honoured even while paused, so the
+    /// scrubber and single-stepping work on a held frame.
+    seek: AtomicI64,
+    /// Index of the frame most recently sent to the display.
+    pos: AtomicUsize,
+}
+
+impl FitsPlayback {
+    fn new() -> Self {
+        Self { paused: AtomicBool::new(false), seek: AtomicI64::new(-1), pos: AtomicUsize::new(0) }
+    }
 }
 
 enum CaptureState {
@@ -514,6 +531,7 @@ struct ViewerApp {
     rec_frame_count: u32,
 
     fits_fps: Arc<AtomicU32>,
+    fits_playback: Arc<FitsPlayback>,
 
     side_panel_open: bool,
     bottom_tab: BottomTab,
@@ -521,6 +539,8 @@ struct ViewerApp {
     bottom_panel_open: bool,
     /// Last measured panel sizes and window geometry, persisted at exit.
     side_panel_width: f32,
+    /// Frames left in which the side panel is held at its restored width.
+    side_panel_settle: u8,
     bottom_panel_height: f32,
     /// `(inner size, outer position)` in logical points.
     window_geometry: Option<([f32; 2], [f32; 2])>,
@@ -817,7 +837,7 @@ impl ViewerApp {
             hist_drag: None,
             hist_log_y: false,
             hist_rgb: true,
-            hist_x_range: HistXRange::Full,
+            hist_x_range: HistXRange::Data,
             overlay_items: Vec::new(),
             #[cfg(feature = "starsolve")]
             show_centroids: false,
@@ -889,10 +909,12 @@ impl ViewerApp {
             rec_filename: String::new(),
             rec_frame_count: 0,
             fits_fps: Arc::new(AtomicU32::new(10)),
+            fits_playback: Arc::new(FitsPlayback::new()),
             side_panel_open: true,
             bottom_tab: BottomTab::Histogram,
             bottom_panel_open: true,
             side_panel_width: 220.0,
+            side_panel_settle: 3,
             bottom_panel_height: 300.0,
             window_geometry: None,
             log, log_rx, log_tx,
@@ -1764,7 +1786,61 @@ impl ViewerApp {
             self.fps = 0.0;
             return;
         }
+        // A FITS file pauses in place: its frames stay loaded, so Play picks
+        // up where it left off and the scrubber keeps working.
+        if matches!(self.capture_state, CaptureState::Fits { .. }) {
+            self.fits_playback.paused.store(true, Ordering::Relaxed);
+            self.capture_running = false;
+            self.frame_times.clear();
+            self.fps = 0.0;
+            return;
+        }
         self.stop_capture();
+    }
+
+    /// Jump FITS playback to frame `index` (wrapping), shown even when paused.
+    fn fits_seek(&mut self, index: i64) {
+        let n = self.fits_frames.as_ref().map_or(0, |f| f.num_frames()) as i64;
+        if n > 0 && matches!(self.capture_state, CaptureState::Fits { .. }) {
+            self.fits_playback.seek.store(index.rem_euclid(n), Ordering::Relaxed);
+        }
+    }
+
+    /// Step FITS playback by `delta` frames from the one on screen.
+    fn fits_step(&mut self, delta: i64) {
+        let pos = self.fits_playback.pos.load(Ordering::Relaxed) as i64;
+        self.fits_seek(pos + delta);
+    }
+
+    fn cycle_colormap(&mut self) {
+        let all = ColormapKind::ALL;
+        let i = all.iter().position(|&k| k == self.colormap.kind).unwrap_or(0);
+        self.colormap = Colormap::new(all[(i + 1) % all.len()]);
+    }
+
+    fn cycle_scale_mode(&mut self) {
+        let all = ScaleMode::ALL;
+        let i = all.iter().position(|&(m, _)| m == self.scale_mode).unwrap_or(0);
+        self.scale_mode = all[(i + 1) % all.len()].0;
+    }
+
+    /// Sky position under the cursor from the last plate solve, as
+    /// `(RA, Dec)` in degrees. `None` without a lock on this frame size.
+    #[cfg(feature = "starsolve")]
+    fn cursor_sky(&self) -> Option<(f64, f64)> {
+        let (px, py) = self.cursor_pixel?;
+        let frame = self.current_frame.as_ref()?;
+        let sol = self.last_solve.as_ref()?.as_ref().ok()?;
+        let cam = &sol.camera_model;
+        if cam.image_width != frame.width || cam.image_height != frame.height {
+            return None;
+        }
+        // Solver pixels are centred on the image, +Y down; aim at the middle
+        // of the hovered pixel.
+        Some(sol.pixel_to_world(
+            px as f64 + 0.5 - frame.width as f64 / 2.0,
+            py as f64 + 0.5 - frame.height as f64 / 2.0,
+        ))
     }
 
     /// Toolbar Play. Resume a paused GigE session in place; otherwise open the
@@ -1779,6 +1855,11 @@ impl ViewerApp {
         #[cfg(feature = "gev")]
         if let CaptureState::Gev { handle, .. } = &self.capture_state {
             let _ = handle.cmd_tx.send(camera::gev::GevCmd::Resume);
+            self.capture_running = true;
+            return;
+        }
+        if matches!(self.capture_state, CaptureState::Fits { .. }) && matches!(self.camera_source, CameraSource::FitsFile(_)) {
+            self.fits_playback.paused.store(false, Ordering::Relaxed);
             self.capture_running = true;
             return;
         }
@@ -1913,7 +1994,8 @@ impl ViewerApp {
                             self.recompute_background();
                         }
                         let (stop_tx, stop_rx) = bounded(1);
-                        start_fits_capture(self.frame_tx.clone(), stop_rx, source, self.fits_fps.clone());
+                        self.fits_playback = Arc::new(FitsPlayback::new());
+                        start_fits_capture(self.frame_tx.clone(), stop_rx, source, self.fits_fps.clone(), self.fits_playback.clone());
                         self.capture_state = CaptureState::Fits { _stop_tx: stop_tx };
                         self.capture_running = true;
                         self.persist_last_source();
@@ -2535,6 +2617,32 @@ impl ViewerApp {
                 if changed {
                     self.fits_fps.store(fps, Ordering::Relaxed);
                 }
+                // Transport: scrub, single-step and pause a multi-frame file.
+                let nframes = self.fits_frames.as_ref().map_or(0, |f| f.num_frames());
+                if nframes > 1 && matches!(self.capture_state, CaptureState::Fits { .. }) {
+                    let pos = self.fits_playback.pos.load(Ordering::Relaxed).min(nframes - 1);
+                    let mut frame_no = pos as u32 + 1;
+                    let scrubbed = widgets::tip(ui, "Drag to jump to a frame of the file", |ui| {
+                        widgets::styled_slider_u32(ui, &mut frame_no, 1..=nframes as u32, "Frame", &pal)
+                    });
+                    if scrubbed && frame_no as usize != pos + 1 {
+                        self.fits_seek(frame_no as i64 - 1);
+                    }
+                    let paused = self.fits_playback.paused.load(Ordering::Relaxed);
+                    ui.horizontal(|ui| {
+                        if widgets::tip(ui, "Previous frame (,)", |ui| widgets::styled_button(ui, "\u{25C0}", &pal)) {
+                            self.fits_step(-1);
+                        }
+                        let (label, tip) = if paused { ("Play", "Resume playback") } else { ("Pause", "Hold the current frame") };
+                        if widgets::tip(ui, tip, |ui| widgets::styled_button(ui, label, &pal)) {
+                            if paused { self.play_or_resume(); } else { self.pause_or_stop(); }
+                        }
+                        if widgets::tip(ui, "Next frame (.)", |ui| widgets::styled_button(ui, "\u{25B6}", &pal)) {
+                            self.fits_step(1);
+                        }
+                        ui.label(egui::RichText::new(format!("{} / {}", pos + 1, nframes)).monospace().size(12.0).color(pal.text_secondary));
+                    });
+                }
             }
 
             // Everything about choosing a source — device lists, manual
@@ -2650,28 +2758,28 @@ impl ViewerApp {
                     let max = self.current_frame.as_ref().map(|f| ((1u64 << f.bit_depth) - 1) as f32).unwrap_or(65535.0);
                     (0.0, max)
                 };
-                widgets::tip(ui, "Pixel value mapped to the bottom of the colormap. Drag the red line on the histogram for finer control.", |ui| {
-                    widgets::styled_slider(ui, &mut self.display_params.scale_min, range_lo..=range_hi, "Min", &pal);
-                });
-                widgets::tip(ui, "Pixel value mapped to the top of the colormap. Drag the blue line on the histogram for finer control.", |ui| {
-                    widgets::styled_slider(ui, &mut self.display_params.scale_max, range_lo..=range_hi, "Max", &pal);
-                });
-                // Exact entry: the sliders are coarse over a 16-bit range.
-                ui.horizontal(|ui| {
-                    let step = ((range_hi - range_lo) / 2000.0).max(0.01) as f64;
-                    let dp = &mut self.display_params;
-                    ui.label("Min");
-                    widgets::tip(ui, "Type or drag an exact lower limit", |ui| {
-                        ui.add(egui::DragValue::new(&mut dp.scale_min).range(range_lo..=range_hi).speed(step).max_decimals(1));
+                // One row per limit: a slider for coarse moves and an exact
+                // entry beside it (the slider is coarse over a 16-bit range).
+                let step = ((range_hi - range_lo) / 2000.0).max(0.01) as f64;
+                let range_row = |ui: &mut egui::Ui, label: &str, value: &mut f32, tip: &str| {
+                    widgets::tip(ui, tip, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(egui::vec2(label_w, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(label);
+                            });
+                            ui.allocate_ui(egui::vec2(100.0, 20.0), |ui| {
+                                widgets::styled_slider_bare(ui, value, range_lo..=range_hi, &pal);
+                            });
+                            ui.add(egui::DragValue::new(value).range(range_lo..=range_hi).speed(step).max_decimals(1));
+                        });
                     });
-                    ui.label("Max");
-                    widgets::tip(ui, "Type or drag an exact upper limit", |ui| {
-                        ui.add(egui::DragValue::new(&mut dp.scale_max).range(range_lo..=range_hi).speed(step).max_decimals(1));
-                    });
-                    if dp.scale_max < dp.scale_min {
-                        dp.scale_max = dp.scale_min;
-                    }
-                });
+                };
+                let dp = &mut self.display_params;
+                range_row(ui, "Min", &mut dp.scale_min, "Pixel value mapped to the bottom of the colormap. Drag the slider, type a value, or drag the red line on the histogram.");
+                range_row(ui, "Max", &mut dp.scale_max, "Pixel value mapped to the top of the colormap. Drag the slider, type a value, or drag the blue line on the histogram.");
+                if dp.scale_max < dp.scale_min {
+                    dp.scale_max = dp.scale_min;
+                }
             } else {
                 ui.label(format!("Range: {:.0} – {:.0}", self.display_params.scale_min, self.display_params.scale_max));
             }
@@ -2748,7 +2856,11 @@ impl ViewerApp {
             if let (Some((px, py)), Some(val)) = (self.cursor_pixel, self.cursor_value) {
                 ui.label(egui::RichText::new(format!("({}, {}) = {:.0}", px, py, val)).monospace());
             } else {
-                ui.label(egui::RichText::new("---").monospace().weak());
+                ui.label(egui::RichText::new("Hover the image for a pixel value").small().color(pal.text_secondary));
+            }
+            #[cfg(feature = "starsolve")]
+            if let Some((ra, dec)) = self.cursor_sky() {
+                ui.label(egui::RichText::new(format_ra_dec(ra, dec)).monospace());
             }
         });
     }
@@ -2895,7 +3007,13 @@ impl ViewerApp {
         let (lo, hi) = match self.hist_x_range {
             HistXRange::Full => (full_lo, full_hi),
             HistXRange::Data => {
-                let (mut lo, mut hi) = pad(hist.data_min as f64, hist.data_max as f64);
+                // Fit the bulk of the data (0.1–99.9 %), not its extremes: one
+                // saturated or hot pixel would otherwise stretch the axis to
+                // full scale and leave the histogram a sliver.
+                let (data_lo, data_hi) = pad(hist.data_min as f64, hist.data_max as f64);
+                let (p_lo, p_hi) = (hist.percentile(0.001) as f64, hist.percentile(0.999) as f64);
+                let w = (p_hi - p_lo).max(16.0);
+                let (mut lo, mut hi) = ((p_lo - w * 0.25).max(data_lo), (p_hi + w * 0.25).min(data_hi));
                 // Keep user-placed lines reachable while fitted to the data.
                 if manual { lo = lo.min(smin); hi = hi.max(smax); }
                 (lo, hi)
@@ -3086,6 +3204,12 @@ impl ViewerApp {
         ui.vertical_centered(|ui| {
             ui.add_space(20.0);
             ui.label(egui::RichText::new("No camera connected").color(pal.text_secondary));
+            ui.label(egui::RichText::new("Exposure, gain and the camera's other controls appear here once one is open.").small().color(pal.text_secondary));
+            ui.add_space(8.0);
+            let tip = format!("Choose a camera or INDI server ({})", ui.ctx().format_shortcut(&SC_CONNECT));
+            if widgets::tip(ui, &tip, |ui| widgets::styled_button(ui, "Connect\u{2026}", &pal)) {
+                self.connect_dialog_open = true;
+            }
         });
     }
 
@@ -4247,10 +4371,13 @@ impl ViewerApp {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(75.0, 18.0), egui::Sense::hover());
                 let (text, color) = if !self.solve_enabled {
                     ("Off", pal.text_secondary)
-                } else if self.solve_busy {
-                    ("Solving...", pal.status_warn)
+                // A lock stays "Locked" while the next frame solves; flipping
+                // to an amber "Solving" between every pair of good solutions
+                // read as trouble.
                 } else if self.last_solve.as_ref().is_some_and(|s| s.is_ok()) {
                     ("Locked", pal.status_ok)
+                } else if self.solve_busy {
+                    ("Solving...", pal.status_warn)
                 } else {
                     ("Searching...", pal.text_secondary)
                 };
@@ -4266,7 +4393,7 @@ impl ViewerApp {
 
             // Reset defaults (far right)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::tip(ui, "Restore the default extraction parameters", |ui| widgets::styled_button(ui, "Reset", &pal)) {
+                if widgets::tip(ui, "Restore every extraction parameter to its default.\nDouble-click a parameter's name to reset just that one.", |ui| widgets::styled_button(ui, "Reset", &pal)) {
                     self.centroid_config = tetra3::CentroidExtractionConfig::default();
                 }
             });
@@ -4336,12 +4463,18 @@ impl ViewerApp {
 
         // Name on the left, value right-aligned in a mono column so the numbers
         // line up into a scannable column directly before each slider.
-        let param_label = |ui: &mut egui::Ui, name: &str, value: &str| {
+        // Double-clicking a name resets just that parameter (applied after the
+        // rows, once each slider has written its value back).
+        let reset_param: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+        let param_label = |ui: &mut egui::Ui, name: &'static str, value: &str| {
             ui.allocate_ui(egui::vec2(label_w, 20.0), |ui| {
                 ui.set_min_width(label_w);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(egui::RichText::new(name).size(12.0).color(pal.text_secondary));
+                    let name_resp = ui.add(egui::Label::new(egui::RichText::new(name).size(12.0).color(pal.text_secondary)).sense(egui::Sense::click()));
+                    if name_resp.double_clicked() {
+                        reset_param.set(Some(name));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(egui::RichText::new(value).size(12.0).monospace().color(pal.text_primary));
                     });
@@ -4382,7 +4515,7 @@ impl ViewerApp {
             let mut v = self.centroid_config.max_centroids.unwrap_or(0) as f32;
             let val = if self.centroid_config.max_centroids.is_none() { "all".into() } else { format!("{}", v.round() as usize) };
             widgets::tip(ui, "Keep only the N brightest centroids for solving; 0 = all", |ui| {
-                param_label(ui, "Stars", &val);
+                param_label(ui, "Max stars", &val);
                 ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
                     widgets::styled_slider_bare(ui, &mut v, 0.0..=500.0, &pal);
                 });
@@ -4392,7 +4525,7 @@ impl ViewerApp {
             let mut v = self.centroid_config.local_bg_block_size.unwrap_or(0) as f32;
             let val = if self.centroid_config.local_bg_block_size.is_none() { "global".into() } else { format!("{} px", v.round() as u32) };
             widgets::tip(ui, "Local background grid cell size in pixels; 0 = one global background level", |ui| {
-                param_label(ui, "BG", &val);
+                param_label(ui, "BG cell", &val);
                 ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
                     widgets::styled_slider_bare(ui, &mut v, 0.0..=256.0, &pal);
                 });
@@ -4402,7 +4535,7 @@ impl ViewerApp {
             let mut v = self.centroid_config.max_elongation.unwrap_or(0.0);
             let val = if self.centroid_config.max_elongation.is_none() { "off".into() } else { format!("{:.1}", v) };
             widgets::tip(ui, "Reject blobs whose major/minor axis ratio exceeds this (trails, close doubles); below 0.5 = off", |ui| {
-                param_label(ui, "Elong", &val);
+                param_label(ui, "Max elong", &val);
                 ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
                     widgets::styled_slider_bare(ui, &mut v, 0.0..=10.0, &pal);
                 });
@@ -4438,6 +4571,21 @@ impl ViewerApp {
                     .color(pal.text_secondary),
             );
         });
+
+        if let Some(name) = reset_param.get() {
+            let def = tetra3::CentroidExtractionConfig::default();
+            let cfg = &mut self.centroid_config;
+            match name {
+                "Pix σ" => cfg.sigma_threshold = def.sigma_threshold,
+                "Min px" => cfg.min_pixels = def.min_pixels,
+                "Max px" => cfg.max_pixels = def.max_pixels,
+                "Max stars" => cfg.max_centroids = def.max_centroids,
+                "BG cell" => cfg.local_bg_block_size = def.local_bg_block_size,
+                "Max elong" => cfg.max_elongation = def.max_elongation,
+                "Blur σ" => cfg.matched_filter_sigma = def.matched_filter_sigma,
+                _ => {}
+            }
+        }
 
         // ── Solve results ───────────────────────────────────────────────────
         if let Some(ref result) = self.last_solve {
@@ -5118,7 +5266,19 @@ const SC_OPEN: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifi
 const SC_CONNECT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
 const SC_QUIT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q);
 const SC_PLAY: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Space);
-const SC_RECORD: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::R);
+// Recording writes files, so it takes a modifier: a stray `R` must not start one.
+const SC_RECORD: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::R);
+const SC_ZOOM_IN: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Equals);
+const SC_ZOOM_IN_PLUS: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Plus);
+const SC_ZOOM_OUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Minus);
+const SC_ZOOM_FIT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F);
+const SC_ZOOM_ACTUAL: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num1);
+const SC_AXES: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::A);
+const SC_COLORBAR: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::C);
+const SC_COLORMAP: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::M);
+const SC_SCALE_MODE: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::D);
+const SC_FRAME_PREV: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Comma);
+const SC_FRAME_NEXT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Period);
 const SC_SIDE_PANEL: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::S);
 const SC_BOTTOM_PANEL: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::B);
 
@@ -5225,8 +5385,33 @@ impl eframe::App for ViewerApp {
             !typing && i.consume_shortcut(&SC_SIDE_PANEL),
             !typing && i.consume_shortcut(&SC_BOTTOM_PANEL),
             !typing && i.consume_shortcut(&SC_PLAY),
-            !typing && i.consume_shortcut(&SC_RECORD),
+            i.consume_shortcut(&SC_RECORD),
         ));
+        // View and playback keys: bare, so quiet while typing.
+        if !typing {
+            let (zin, zout, zfit, zact, axes, cbar, cmap, smode, prev, next) = ctx.input_mut(|i| (
+                i.consume_shortcut(&SC_ZOOM_IN) || i.consume_shortcut(&SC_ZOOM_IN_PLUS),
+                i.consume_shortcut(&SC_ZOOM_OUT),
+                i.consume_shortcut(&SC_ZOOM_FIT),
+                i.consume_shortcut(&SC_ZOOM_ACTUAL),
+                i.consume_shortcut(&SC_AXES),
+                i.consume_shortcut(&SC_COLORBAR),
+                i.consume_shortcut(&SC_COLORMAP),
+                i.consume_shortcut(&SC_SCALE_MODE),
+                i.consume_shortcut(&SC_FRAME_PREV),
+                i.consume_shortcut(&SC_FRAME_NEXT),
+            ));
+            if zin { self.image_viewer.zoom_by(imageview::ZOOM_STEP); }
+            if zout { self.image_viewer.zoom_by(1.0 / imageview::ZOOM_STEP); }
+            if zfit { self.image_viewer.zoom_fit(); }
+            if zact { self.image_viewer.zoom_actual(); }
+            if axes { self.display_params.show_axes = !self.display_params.show_axes; }
+            if cbar { self.display_params.show_colorbar = !self.display_params.show_colorbar; }
+            if cmap { self.cycle_colormap(); }
+            if smode { self.cycle_scale_mode(); }
+            if prev { self.fits_step(-1); }
+            if next { self.fits_step(1); }
+        }
         if sc_side { self.side_panel_open = !self.side_panel_open; }
         if sc_bottom { self.bottom_panel_open = !self.bottom_panel_open; }
         if sc_open && self.pending_fits_path.is_none() { self.open_fits_dialog(); }
@@ -5279,12 +5464,31 @@ impl eframe::App for ViewerApp {
 
                     // ── View ────────────────────────────────────────────
                     ui.menu_button("View", |ui| {
+                        if ui.add(egui::Button::new("Zoom In").shortcut_text(ctx.format_shortcut(&SC_ZOOM_IN))).clicked() {
+                            self.image_viewer.zoom_by(imageview::ZOOM_STEP);
+                        }
+                        if ui.add(egui::Button::new("Zoom Out").shortcut_text(ctx.format_shortcut(&SC_ZOOM_OUT))).clicked() {
+                            self.image_viewer.zoom_by(1.0 / imageview::ZOOM_STEP);
+                        }
+                        if ui.add(egui::Button::new("Zoom to Fit").shortcut_text(ctx.format_shortcut(&SC_ZOOM_FIT))).clicked() {
+                            self.image_viewer.zoom_fit();
+                            ui.close();
+                        }
+                        if ui.add(egui::Button::new("Actual Pixels (1:1)").shortcut_text(ctx.format_shortcut(&SC_ZOOM_ACTUAL))).clicked() {
+                            self.image_viewer.zoom_actual();
+                            ui.close();
+                        }
+                        ui.separator();
                         ui.menu_button("Colormap", |ui| {
                             for &kind in ColormapKind::ALL {
                                 if menu_radio(ui, self.colormap.kind == kind, kind.name()) {
                                     self.colormap = Colormap::new(kind);
                                     ui.close();
                                 }
+                            }
+                            ui.separator();
+                            if ui.add(egui::Button::new("Next Colormap").shortcut_text(ctx.format_shortcut(&SC_COLORMAP))).clicked() {
+                                self.cycle_colormap();
                             }
                         });
                         ui.menu_button("Scale Mode", |ui| {
@@ -5293,6 +5497,10 @@ impl eframe::App for ViewerApp {
                                     self.scale_mode = mode;
                                     ui.close();
                                 }
+                            }
+                            ui.separator();
+                            if ui.add(egui::Button::new("Next Scale Mode").shortcut_text(ctx.format_shortcut(&SC_SCALE_MODE))).clicked() {
+                                self.cycle_scale_mode();
                             }
                         });
                         ui.menu_button("Transfer Function", |ui| {
@@ -5311,10 +5519,10 @@ impl eframe::App for ViewerApp {
                             self.bottom_panel_open = !self.bottom_panel_open;
                         }
                         ui.separator();
-                        if menu_check(ui, self.display_params.show_axes, "Show Axes") {
+                        if menu_check_sc(ui, self.display_params.show_axes, "Show Axes", ctx.format_shortcut(&SC_AXES)) {
                             self.display_params.show_axes = !self.display_params.show_axes;
                         }
-                        if menu_check(ui, self.display_params.show_colorbar, "Show Colorbar") {
+                        if menu_check_sc(ui, self.display_params.show_colorbar, "Show Colorbar", ctx.format_shortcut(&SC_COLORBAR)) {
                             self.display_params.show_colorbar = !self.display_params.show_colorbar;
                         }
                         #[cfg(feature = "starsolve")]
@@ -5473,6 +5681,31 @@ impl eframe::App for ViewerApp {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         ui.label(egui::RichText::new(format!("{:.1} fps", self.fps)).monospace().size(13.0).color(pal.accent))
                             .on_hover_text("Frames per second reaching the display");
+                        // Zoom group (laid out right to left). Scroll or pinch
+                        // over the image zooms at the cursor; these are the
+                        // discoverable, clickable equivalents.
+                        if self.current_frame.is_some() {
+                            ui.separator();
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let fmt = |sc: &egui::KeyboardShortcut| ctx.format_shortcut(sc);
+                            if widgets::tip(ui, &format!("One image pixel per screen pixel ({})", fmt(&SC_ZOOM_ACTUAL)), |ui| widgets::styled_button(ui, "1:1", &pal)) {
+                                self.image_viewer.zoom_actual();
+                            }
+                            if widgets::tip(ui, &format!("Fit the whole frame in view ({}, or double-click the image)", fmt(&SC_ZOOM_FIT)), |ui| widgets::styled_button(ui, "Fit", &pal)) {
+                                self.image_viewer.zoom_fit();
+                            }
+                            if widgets::tip(ui, &format!("Zoom in ({}, or scroll over the image)", fmt(&SC_ZOOM_IN)), |ui| widgets::styled_button(ui, "+", &pal)) {
+                                self.image_viewer.zoom_by(imageview::ZOOM_STEP);
+                            }
+                            let pct = self.image_viewer.zoom_percent();
+                            let pct_text = if pct < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") };
+                            let color = if self.image_viewer.is_zoomed() { pal.text_primary } else { pal.text_secondary };
+                            ui.add_sized([52.0, 18.0], egui::Label::new(egui::RichText::new(pct_text).monospace().size(12.0).color(color)))
+                                .on_hover_text("Display scale: 100% is one image pixel per screen pixel.\nDrag the image to pan when zoomed in.");
+                            if widgets::tip(ui, &format!("Zoom out ({})", fmt(&SC_ZOOM_OUT)), |ui| widgets::styled_button(ui, "\u{2212}", &pal)) {
+                                self.image_viewer.zoom_by(1.0 / imageview::ZOOM_STEP);
+                            }
+                        }
                     });
                 });
             });
@@ -5539,17 +5772,26 @@ impl eframe::App for ViewerApp {
                         {
                             // solve_busy also covers extraction-only jobs; only
                             // call it solving when the solver is actually on.
-                            if self.solve_enabled && self.solve_busy {
-                                ui.label(egui::RichText::new("Solving…").size(small).monospace()
-                                    .color(pal.status_warn));
-                            } else if self.last_solve.as_ref().is_some_and(|s| s.is_ok()) {
+                            // The last result wins over "busy", so a steady
+                            // lock does not flicker amber between frames.
+                            if self.last_solve.as_ref().is_some_and(|s| s.is_ok()) {
                                 ui.label(egui::RichText::new("Solved").size(small).monospace()
                                     .color(pal.status_ok));
+                            } else if self.solve_enabled && self.solve_busy {
+                                ui.label(egui::RichText::new("Solving…").size(small).monospace()
+                                    .color(pal.status_warn));
                             }
                         }
                         if let (Some((px, py)), Some(val)) = (self.cursor_pixel, self.cursor_value) {
                             ui.label(egui::RichText::new(format!("({}, {}) = {:.0}", px, py, val))
                                 .size(small).monospace().color(pal.text_primary));
+                            #[cfg(feature = "starsolve")]
+                            if let Some((ra, dec)) = self.cursor_sky() {
+                                sep(ui);
+                                ui.label(egui::RichText::new(format_ra_dec(ra, dec))
+                                    .size(small).monospace().color(pal.text_primary))
+                                    .on_hover_text("Sky position under the cursor, from the last plate solve");
+                            }
                         }
                     });
                 });
@@ -5562,8 +5804,19 @@ impl eframe::App for ViewerApp {
 
         // Side panel — rendered before bottom panel so it extends full height to status bar
         if self.side_panel_open {
-            let resp = egui::Panel::left("controls")
-                .resizable(true).default_size(self.side_panel_width)
+            // egui grows a panel to fit its content, and the first layout
+            // passes (grids before their column widths are known) overshoot
+            // by a fixed amount. Adopting that made the panel 50 pt wider on
+            // every launch, so hold it at the restored width until the
+            // layout has settled.
+            let settling = self.side_panel_settle > 0;
+            self.side_panel_settle = self.side_panel_settle.saturating_sub(1);
+            let mut panel = egui::Panel::left("controls")
+                .resizable(true).default_size(self.side_panel_width);
+            if settling {
+                panel = panel.max_size(self.side_panel_width);
+            }
+            let resp = panel
                 .frame(egui::Frame::new()
                     .fill(pal.panel_fill)
                     .inner_margin(egui::Margin { left: 6, right: 6, top: 8, bottom: 6 })
@@ -5571,7 +5824,9 @@ impl eframe::App for ViewerApp {
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| { self.side_panel(ui); });
                 });
-            self.side_panel_width = resp.response.rect.width();
+            if !settling {
+                self.side_panel_width = resp.response.rect.width();
+            }
         }
 
         // Bottom tabbed panel — rendered after side panel so it only spans the image area
@@ -6468,7 +6723,7 @@ impl ViewerApp {
 
 // ── Sim capture ─────────────────────────────────────────────────────────────
 
-fn start_fits_capture(tx: Sender<FrameData>, stop_rx: Receiver<()>, mut source: fits_source::FitsSource, target_fps: Arc<AtomicU32>) {
+fn start_fits_capture(tx: Sender<FrameData>, stop_rx: Receiver<()>, mut source: fits_source::FitsSource, target_fps: Arc<AtomicU32>, playback: Arc<FitsPlayback>) {
     let bit_depth = source.bit_depth;
     thread::spawn(move || {
         loop {
@@ -6479,6 +6734,16 @@ fn start_fits_capture(tx: Sender<FrameData>, stop_rx: Receiver<()>, mut source: 
                 Ok(()) | Err(crossbeam_channel::TryRecvError::Disconnected) => break,
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
+            // A seek shows its frame even while paused; otherwise a paused
+            // file just idles, still watching for stop.
+            let seek = playback.seek.swap(-1, Ordering::Relaxed);
+            if seek >= 0 {
+                source.seek(seek as usize);
+            } else if playback.paused.load(Ordering::Relaxed) {
+                thread::sleep(std::time::Duration::from_millis(15));
+                continue;
+            }
+            playback.pos.store(source.position(), Ordering::Relaxed);
             let mono = source.next_frame();
             let frame_data = FrameData::from_pixels(mono, source.width, source.height, bit_depth);
             if tx.try_send(frame_data).is_err() && tx.is_empty() { break; }
@@ -6514,7 +6779,22 @@ fn process_image(img: DynamicImage, bit_depth: u8) -> FrameData {
     }
 }
 
+/// `RA 06h 41m 12.3s  Dec +23° 28' 09"` from degrees.
+#[cfg(feature = "starsolve")]
+fn format_ra_dec(ra_deg: f64, dec_deg: f64) -> String {
+    // Round in the smallest displayed unit first so 59.95 s carries cleanly.
+    let ra_ds = ((ra_deg.rem_euclid(360.0) / 15.0 * 36000.0).round() as i64).rem_euclid(24 * 36000);
+    let (h, m, s) = (ra_ds / 36000, ra_ds / 600 % 60, (ra_ds % 600) as f64 / 10.0);
+    let dec_s = (dec_deg.abs() * 3600.0).round() as i64;
+    let sign = if dec_deg < 0.0 { '-' } else { '+' };
+    format!(
+        "RA {h:02}h {m:02}m {s:04.1}s  Dec {sign}{:02}\u{00B0} {:02}' {:02}\"",
+        dec_s / 3600, dec_s / 60 % 60, dec_s % 60,
+    )
+}
+
 /// Menu item with checkmark prefix for toggles.
+#[cfg_attr(not(feature = "starsolve"), allow(dead_code))]
 fn menu_check(ui: &mut egui::Ui, checked: bool, label: &str) -> bool {
     let prefix = if checked { "\u{2713}  " } else { "    " };
     ui.button(format!("{prefix}{label}")).clicked()

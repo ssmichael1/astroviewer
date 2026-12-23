@@ -349,6 +349,16 @@ impl FitsSource {
         Arc::clone(&self.frames)
     }
 
+    /// Index of the frame `next_frame` will return.
+    pub fn position(&self) -> usize {
+        self.current
+    }
+
+    /// Make frame `i` (wrapping) the next one returned.
+    pub fn seek(&mut self, i: usize) {
+        self.current = i % self.frames.num_frames().max(1);
+    }
+
     /// The next frame, cycling back to the start. A shared handle, not a copy.
     ///
     /// Values are the BSCALE/BZERO-corrected physical values; they are *not*

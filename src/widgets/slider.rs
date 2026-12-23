@@ -123,6 +123,7 @@ fn slider_core(
 }
 
 /// Styled slider for f32 values (linear).
+#[allow(dead_code)]
 pub fn styled_slider(
     ui: &mut egui::Ui,
     value: &mut f32,

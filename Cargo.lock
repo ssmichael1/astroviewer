@@ -4463,9 +4463,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "toupcam"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ce721df7a6637c340efa1ff8976f88c07d40ee17b3ce04f16904c65d130e49c"
+checksum = "2d5dd0dd06abd1a24e4245681331de9fc64f380a680fb095a07e2e456c60ea79"
 dependencies = [
  "image",
  "thiserror 2.0.21",
@@ -4474,9 +4474,9 @@ dependencies = [
 
 [[package]]
 name = "toupcam-sys"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f79eaff4d997344f474f6c4bf714113c31fe36c532ddb59bcc41262182c21bb2"
+checksum = "135f01032cfbfa4a291900748fe03f1cd60dcce3b7a33f2a61b256888bcc742a"
 
 [[package]]
 name = "tracing"

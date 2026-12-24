@@ -1868,8 +1868,11 @@ impl ViewerApp {
     }
 
     fn stop_capture(&mut self) {
-        // Invalidates the preview of any FITS load still in flight.
+        // Abandon any FITS load still in flight: invalidate its preview frame
+        // and drop the receiver, so a file that finishes loading after the
+        // user has moved to another source cannot start playing over it.
         self.fits_load_gen.fetch_add(1, Ordering::Relaxed);
+        self.pending_fits_load = None;
         match std::mem::replace(&mut self.capture_state, CaptureState::Stopped) {
             CaptureState::Fits { _stop_tx } => {}
             #[cfg(feature = "svbony")]

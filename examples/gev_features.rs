@@ -142,7 +142,7 @@ fn load_genapi(dev: &mut Device)
         let mut s = String::new();
         for i in 0..a.len() {
             let mut e = a.by_index(i)?;
-            if e.name().to_ascii_lowercase().ends_with(".xml") { e.read_to_string(&mut s)?; break; }
+            if e.name_raw().to_ascii_lowercase().ends_with(b".xml") { e.read_to_string(&mut s)?; break; }
         }
         s
     } else { String::from_utf8(bytes)? };

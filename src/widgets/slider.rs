@@ -1,5 +1,5 @@
 use eframe::egui;
-use super::Palette;
+use super::{Palette, CONTROL_H};
 
 /// Mapping from slider position [0,1] to value and back.
 enum SliderMapping {
@@ -17,10 +17,10 @@ fn slider_core(
     fmt: &str,
     mapping: &SliderMapping,
     pal: &Palette,
-) -> bool {
+) -> egui::Response {
     let old = *value;
 
-    ui.horizontal(|ui| {
+    let mut response = ui.horizontal(|ui| {
         if !label.is_empty() {
             ui.label(label);
         }
@@ -33,7 +33,7 @@ fn slider_core(
             avail.clamp(60.0, 150.0) - 50.0
         };
         let handle_r = 7.0;
-        let height = 20.0;
+        let height = CONTROL_H;
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(desired_width, height),
             egui::Sense::click_and_drag(),
@@ -57,8 +57,8 @@ fn slider_core(
             }
         }
 
-        // Arrow key support when hovered
-        if response.hovered() {
+        // Arrow keys nudge the value while hovered or keyboard-focused.
+        if response.hovered() || response.has_focus() {
             let step = (max - min) * 0.01; // 1% per keypress
             if ui.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp)) {
                 *value = (*value + step).min(max);
@@ -84,6 +84,7 @@ fn slider_core(
             egui::pos2(track_left, track_y - track_h / 2.0),
             egui::pos2(track_right, track_y + track_h / 2.0),
         );
+        let enabled = ui.is_enabled();
         painter.rect_filled(track_rect, egui::CornerRadius::same(2), pal.slider_track);
         painter.hline(track_rect.x_range(), track_rect.min.y,
             egui::Stroke::new(1.0, pal.slider_track_top));
@@ -93,12 +94,12 @@ fn slider_core(
             egui::pos2(track_left + t * track_width, track_rect.max.y),
         );
         if filled_rect.width() > 1.0 {
-            painter.rect_filled(filled_rect, egui::CornerRadius::same(2), pal.accent);
+            painter.rect_filled(filled_rect, egui::CornerRadius::same(2), if enabled { pal.accent } else { pal.border });
         }
 
         let handle_x = track_left + t * track_width;
         let hc = egui::pos2(handle_x, track_y);
-        let hovered = response.hovered() || response.dragged();
+        let hovered = response.hovered() || response.dragged() || response.has_focus();
 
         painter.circle_filled(egui::pos2(hc.x, hc.y + 1.0), handle_r, pal.slider_handle_shadow);
         let hbg = if hovered { pal.slider_handle_hover } else { pal.slider_handle };
@@ -117,23 +118,29 @@ fn slider_core(
             };
             ui.label(egui::RichText::new(display).monospace().size(12.0));
         }
-    });
+        response
+    })
+    .inner;
 
-    *value != old
+    if *value != old {
+        response.mark_changed();
+    }
+    response
 }
 
 /// Styled slider for f32 values (linear).
+#[allow(dead_code)]
 pub fn styled_slider(
     ui: &mut egui::Ui,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     label: &str,
     pal: &Palette,
-) -> bool {
+) -> egui::Response {
     let mut v = *value as f64;
-    let changed = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, label, "2", &SliderMapping::Linear, pal);
+    let response = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, label, "2", &SliderMapping::Linear, pal);
     *value = v as f32;
-    changed
+    response
 }
 
 /// Styled logarithmic slider for f32 values (integer display).
@@ -144,11 +151,11 @@ pub fn styled_slider_log(
     range: std::ops::RangeInclusive<f32>,
     label: &str,
     pal: &Palette,
-) -> bool {
+) -> egui::Response {
     let mut v = *value as f64;
-    let changed = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, label, "d", &SliderMapping::Logarithmic, pal);
+    let response = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, label, "d", &SliderMapping::Logarithmic, pal);
     *value = v.round() as f32;
-    changed
+    response
 }
 
 /// Styled logarithmic slider for f32 values (decimal display).
@@ -159,11 +166,11 @@ pub fn styled_slider_log_f(
     range: std::ops::RangeInclusive<f32>,
     label: &str,
     pal: &Palette,
-) -> bool {
+) -> egui::Response {
     let mut v = *value as f64;
-    let changed = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, label, "2", &SliderMapping::Logarithmic, pal);
+    let response = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, label, "2", &SliderMapping::Logarithmic, pal);
     *value = v as f32;
-    changed
+    response
 }
 
 /// Styled slider for f32 — no value text, fills available width.
@@ -172,11 +179,11 @@ pub fn styled_slider_bare(
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     pal: &Palette,
-) -> bool {
+) -> egui::Response {
     let mut v = *value as f64;
-    let changed = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, "", "none", &SliderMapping::Linear, pal);
+    let response = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, "", "none", &SliderMapping::Linear, pal);
     *value = v as f32;
-    changed
+    response
 }
 
 /// Styled logarithmic slider — no value text, fills available width.
@@ -186,11 +193,11 @@ pub fn styled_slider_log_bare(
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     pal: &Palette,
-) -> bool {
+) -> egui::Response {
     let mut v = *value as f64;
-    let changed = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, "", "none", &SliderMapping::Logarithmic, pal);
+    let response = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, "", "none", &SliderMapping::Logarithmic, pal);
     *value = v.round() as f32;
-    changed
+    response
 }
 
 /// Styled slider for u32 values.
@@ -200,9 +207,23 @@ pub fn styled_slider_u32(
     range: std::ops::RangeInclusive<u32>,
     label: &str,
     pal: &Palette,
-) -> bool {
+) -> egui::Response {
     let mut v = *value as f64;
-    let changed = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, label, "d", &SliderMapping::Linear, pal);
+    let response = slider_core(ui, &mut v, *range.start() as f64, *range.end() as f64, label, "d", &SliderMapping::Linear, pal);
     *value = v.round() as u32;
-    changed
+    response
+}
+
+/// Bare slider over an `f64` range, linear or logarithmic, filling the
+/// available width. For camera features whose range exceeds `f32` precision.
+#[allow(dead_code)] // used only by the GigE panel
+pub fn styled_slider_f64(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    logarithmic: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let mapping = if logarithmic { SliderMapping::Logarithmic } else { SliderMapping::Linear };
+    slider_core(ui, value, *range.start(), *range.end(), "", "none", &mapping, pal)
 }

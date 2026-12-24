@@ -1,5 +1,5 @@
 use eframe::egui;
-use super::Palette;
+use super::{focus_ring, Palette, CONTROL_H};
 
 /// A modern styled combo box / dropdown.
 pub fn combo_box<T: PartialEq + Copy>(
@@ -9,50 +9,73 @@ pub fn combo_box<T: PartialEq + Copy>(
     current: &mut T,
     options: &[(T, &str)],
     pal: &Palette,
-) -> bool {
-    let mut changed = false;
-
-    let current_label = options
-        .iter()
-        .find(|(v, _)| *v == *current)
-        .map(|(_, l)| *l)
-        .unwrap_or("—");
-
+) -> egui::Response {
+    let selected = options.iter().position(|(v, _)| *v == *current);
+    let labels: Vec<&str> = options.iter().map(|(_, l)| *l).collect();
+    let popup_id = ui.make_persistent_id(id);
+    let mut inner = |ui: &mut egui::Ui| {
+        let (response, pick) = combo_core(ui, popup_id, selected, &labels, pal);
+        if let Some(i) = pick {
+            *current = options[i].0;
+        }
+        response
+    };
     if !label.is_empty() {
         ui.horizontal(|ui| {
             ui.label(label);
-            changed = combo_box_inner(ui, id, current, current_label, options, pal);
-        });
+            inner(ui)
+        })
+        .inner
     } else {
-        changed = combo_box_inner(ui, id, current, current_label, options, pal);
+        inner(ui)
     }
-
-    changed
 }
 
-fn combo_box_inner<T: PartialEq + Copy>(
+/// Combo box over a run-time list of labels (device names, camera enum
+/// entries). `selected` is the current index, if any; returns the index the
+/// user picked this frame.
+#[allow(dead_code)] // used only by the GigE and INDI panels
+pub fn combo_box_dyn(
     ui: &mut egui::Ui,
-    id: &str,
-    current: &mut T,
-    current_label: &str,
-    options: &[(T, &str)],
+    id: impl std::hash::Hash + std::fmt::Debug,
+    selected: Option<usize>,
+    labels: &[&str],
     pal: &Palette,
-) -> bool {
-    let mut changed = false;
+) -> Option<usize> {
     let popup_id = ui.make_persistent_id(id);
+    combo_core(ui, popup_id, selected, labels, pal).1
+}
+
+fn combo_core(
+    ui: &mut egui::Ui,
+    popup_id: egui::Id,
+    selected: Option<usize>,
+    labels: &[&str],
+    pal: &Palette,
+) -> (egui::Response, Option<usize>) {
+    let mut picked = None;
+    let current_label = selected.and_then(|i| labels.get(i).copied()).unwrap_or("—");
     let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
 
     let desired_width = ui.available_width().clamp(80.0, 160.0);
-    let height = 28.0;
+    let height = CONTROL_H;
 
     let border_color = if is_open { pal.combo_border_open } else { pal.combo_border };
 
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, mut response) = ui.allocate_exact_size(
         egui::vec2(desired_width, height),
         egui::Sense::click(),
     );
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, current_label));
 
-    let bg = if response.hovered() || is_open { pal.combo_hover_bg } else { pal.combo_bg };
+    let bg = if !enabled {
+        pal.bg_surface
+    } else if response.hovered() || is_open {
+        pal.combo_hover_bg
+    } else {
+        pal.combo_bg
+    };
 
     let painter = ui.painter();
     painter.rect(
@@ -62,6 +85,7 @@ fn combo_box_inner<T: PartialEq + Copy>(
         egui::Stroke::new(1.0, border_color),
         egui::StrokeKind::Inside,
     );
+    focus_ring(painter, &response, rect, egui::CornerRadius::same(6), pal);
 
     let text_rect = rect.shrink2(egui::vec2(10.0, 0.0));
     painter.text(
@@ -69,7 +93,7 @@ fn combo_box_inner<T: PartialEq + Copy>(
         egui::Align2::LEFT_CENTER,
         current_label,
         egui::FontId::proportional(13.0),
-        pal.combo_text,
+        if enabled { pal.combo_text } else { pal.text_secondary },
     );
 
     // Chevron
@@ -113,12 +137,12 @@ fn combo_box_inner<T: PartialEq + Copy>(
         .frame(popup_frame)
         .show(|ui| {
             ui.set_width(desired_width - 4.0);
-            for &(value, label) in options {
-                let is_selected = value == *current;
+            for (i, &label) in labels.iter().enumerate() {
+                let is_selected = Some(i) == selected;
                 let item_rect = ui.available_rect_before_wrap();
                 let item_rect = egui::Rect::from_min_size(
                     item_rect.min,
-                    egui::vec2(desired_width - 4.0, 26.0),
+                    egui::vec2(desired_width - 4.0, CONTROL_H),
                 );
                 let resp = ui.allocate_rect(item_rect, egui::Sense::click());
 
@@ -147,12 +171,14 @@ fn combo_box_inner<T: PartialEq + Copy>(
                 );
 
                 if resp.clicked() {
-                    *current = value;
-                    changed = true;
+                    picked = Some(i);
                     // `CloseOnClick` (the default) closes the popup for us.
                 }
             }
         });
 
-    changed
+    if picked.is_some() {
+        response.mark_changed();
+    }
+    (response, picked)
 }

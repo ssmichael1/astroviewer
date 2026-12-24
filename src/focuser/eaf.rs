@@ -9,28 +9,58 @@
 //! Nothing here may call the SDK on the main thread. On macOS the SDK pumps
 //! the current thread's run loop while it scans for HID devices, and on the
 //! main thread that re-enters winit's event handler and aborts the process.
-//! Scanning therefore runs on a throwaway thread and opening happens inside
-//! the focuser thread itself.
+//! Opening happens inside the focuser thread itself.
+//!
+//! Scanning runs on one worker thread that lives as long as the process. It
+//! must not be a thread that exits: the SDK's HID manager binds itself to the
+//! run loop of the first thread that scans, and keeps scheduling newly
+//! attached devices on that run loop. Once that thread is gone the run loop
+//! is freed, and the next scan after a focuser is plugged in traps inside
+//! `CFRunLoopAddSource`.
 
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 
 use super::{FocuserDriver, FocuserTelemetry};
 use crate::LogEntry;
 
 pub use zwo_eaf::FocuserInfo;
 
-/// Scan for attached EAF focusers on a background thread. The list arrives
-/// on the returned channel; empty when none is plugged in or the SDK cannot
-/// be reached. If the thread cannot be spawned the sender is dropped and the
-/// receiver reports Disconnected, which callers treat as an empty scan.
+type ScanReply = Sender<Vec<FocuserInfo>>;
+
+/// Request channel of the process-lifetime scan thread, started on first use.
+/// `None` if the thread could not be spawned.
+fn scan_worker() -> Option<&'static Sender<ScanReply>> {
+    static WORKER: OnceLock<Option<Sender<ScanReply>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (req_tx, req_rx) = unbounded::<ScanReply>();
+            thread::Builder::new()
+                .name("eaf-scan".into())
+                .spawn(move || {
+                    // `req_tx` lives in the static, so this loop never ends.
+                    for reply in req_rx {
+                        let _ = reply.send(zwo_eaf::connected_focusers().unwrap_or_default());
+                    }
+                })
+                .ok()
+                .map(|_| req_tx)
+        })
+        .as_ref()
+}
+
+/// Scan for attached EAF focusers on the scan thread. The list arrives on
+/// the returned channel; empty when none is plugged in or the SDK cannot be
+/// reached. If the scan thread could not be started the sender is dropped and
+/// the receiver reports Disconnected, which callers treat as an empty scan.
 pub fn scan() -> Receiver<Vec<FocuserInfo>> {
     let (tx, rx) = bounded(1);
-    let _ = thread::Builder::new().name("eaf-scan".into()).spawn(move || {
-        let _ = tx.send(zwo_eaf::connected_focusers().unwrap_or_default());
-    });
+    if let Some(worker) = scan_worker() {
+        let _ = worker.send(tx);
+    }
     rx
 }
 

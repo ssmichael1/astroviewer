@@ -481,6 +481,11 @@ struct ViewerApp {
     last_centroids: Vec<tetra3::Centroid>,
     #[cfg(feature = "starsolve")]
     last_solve: Option<tetra3::SolveResult>,
+    /// Why the last extraction returned nothing, when tetra3 rejected the
+    /// frame or the settings; shown in the Plate Solve tab instead of a
+    /// silent zero-star result.
+    #[cfg(feature = "starsolve")]
+    extract_error: Option<String>,
     #[cfg(feature = "starsolve")]
     camera_model: Option<tetra3::CameraModel>,
     #[cfg(feature = "starsolve")]
@@ -881,6 +886,8 @@ impl ViewerApp {
             last_centroids: Vec::new(),
             #[cfg(feature = "starsolve")]
             last_solve: None,
+            #[cfg(feature = "starsolve")]
+            extract_error: None,
             #[cfg(feature = "focus")]
             focus_history: focus::FocusHistory::new(400),
             #[cfg(feature = "focus")]
@@ -1144,6 +1151,9 @@ impl ViewerApp {
                 self.centroid_config.local_bg_block_size = cfg.local_bg_block_size;
                 self.centroid_config.max_elongation = cfg.max_elongation;
                 self.centroid_config.matched_filter_sigma = cfg.matched_filter_sigma;
+                // A hand-edited or older file may hold values the sliders
+                // can no longer produce.
+                sanitize_centroid_config(&mut self.centroid_config);
                 self.tracking_mode = cfg.tracking_mode;
                 self.solve_enabled = cfg.solve_enabled;
 
@@ -2387,6 +2397,7 @@ impl ViewerApp {
             // busy flag is taken from it.
             if self.solve_enabled {
                 self.centroid_time_ms = out.extract_ms;
+                self.extract_error = out.extract_error;
                 self.centroid_count = out.centroids.len();
                 self.last_centroids = out.centroids;
                 #[cfg(feature = "focus")]
@@ -4278,6 +4289,7 @@ impl ViewerApp {
                 // would otherwise keep being drawn over every new frame, and a
                 // stale lock would keep seeding FOV/attitude hints.
                 self.last_solve = None;
+                self.extract_error = None;
                 self.last_centroids.clear();
                 self.centroid_count = 0;
                 self.overlay_items.clear();
@@ -4507,6 +4519,9 @@ impl ViewerApp {
                 });
             });
             self.centroid_config.min_pixels = v.round() as usize;
+            // The two limits push each other rather than cross: tetra3
+            // rejects min > max, and no blob could pass both anyway.
+            self.centroid_config.max_pixels = self.centroid_config.max_pixels.max(self.centroid_config.min_pixels);
 
             let mut v = self.centroid_config.max_pixels as f32;
             widgets::tip(ui, "Largest blob accepted; rejects saturated stars, planets and glare (log-spaced slider)", |ui| {
@@ -4516,6 +4531,7 @@ impl ViewerApp {
                 });
             });
             self.centroid_config.max_pixels = v as usize;
+            self.centroid_config.min_pixels = self.centroid_config.min_pixels.min(self.centroid_config.max_pixels);
         });
 
         // Row 2
@@ -4542,13 +4558,14 @@ impl ViewerApp {
 
             let mut v = self.centroid_config.max_elongation.unwrap_or(0.0);
             let val = if self.centroid_config.max_elongation.is_none() { "off".into() } else { format!("{:.1}", v) };
-            widgets::tip(ui, "Reject blobs whose major/minor axis ratio exceeds this (trails, close doubles); below 0.5 = off", |ui| {
+            widgets::tip(ui, "Reject blobs whose major/minor axis ratio exceeds this (trails, close doubles); below 1 = off", |ui| {
                 param_label(ui, "Max elong", &val);
                 ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
                     widgets::styled_slider_bare(ui, &mut v, 0.0..=10.0, &pal).changed();
                 });
             });
-            self.centroid_config.max_elongation = if v < 0.5 { None } else { Some(v) };
+            // A ratio below 1 cannot occur, and tetra3 rejects it as a limit.
+            self.centroid_config.max_elongation = if v < 1.0 { None } else { Some(v) };
         });
 
         // Row 3
@@ -4593,6 +4610,11 @@ impl ViewerApp {
                 "Blur σ" => cfg.matched_filter_sigma = def.matched_filter_sigma,
                 _ => {}
             }
+        }
+
+        if let Some(ref err) = self.extract_error {
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(format!("Extraction failed: {err}")).color(pal.status_err));
         }
 
         // ── Solve results ───────────────────────────────────────────────────
@@ -6011,12 +6033,33 @@ struct SolveParams {
 #[cfg(feature = "starsolve")]
 struct SolveOutput {
     centroids: Vec<tetra3::Centroid>,
+    /// tetra3's reason when extraction failed (`centroids` is then empty).
+    extract_error: Option<String>,
     extract_ms: f32,
     solve: Option<tetra3::SolveResult>,
     #[cfg(feature = "focus")]
     focus: Option<focus::FocusSample>,
     #[cfg(feature = "focus")]
     focuser: Option<(i32, bool)>,
+}
+
+/// Bring extraction settings into the range tetra3 accepts. The sliders
+/// already stay inside it; this covers settings read from a file. Limits that
+/// cannot be met are switched off rather than guessed at.
+#[cfg(feature = "starsolve")]
+fn sanitize_centroid_config(cfg: &mut tetra3::CentroidExtractionConfig) {
+    let def = tetra3::CentroidExtractionConfig::default();
+    if cfg.sigma_threshold.is_nan() || cfg.sigma_threshold <= 0.0 {
+        cfg.sigma_threshold = def.sigma_threshold;
+    }
+    cfg.min_pixels = cfg.min_pixels.max(1);
+    cfg.max_pixels = cfg.max_pixels.max(cfg.min_pixels);
+    if cfg.max_elongation.is_some_and(|v| v.is_nan() || v < 1.0) {
+        cfg.max_elongation = None;
+    }
+    if cfg.matched_filter_sigma.is_some_and(|v| v.is_nan() || v <= 0.0) {
+        cfg.matched_filter_sigma = None;
+    }
 }
 
 /// Long-lived worker running extraction and solving off the UI thread. One
@@ -6038,7 +6081,7 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
             // sliders map across directly; knobs the fast path doesn't have
             // (Blur σ) are simply ignored, and its own extras (sharpness gate,
             // saturation level) stay at their defaults.
-            let centroids: Vec<tetra3::Centroid> = if job.tracking {
+            let extracted = if job.tracking {
                 let cfg = tetra3::FastCentroidConfig {
                     sigma_threshold: job.centroid_config.sigma_threshold,
                     // The fast path has no global-background option; fall back
@@ -6053,9 +6096,11 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
                 tetra3::extract_centroids_fast(&job.mono, job.width, job.height, &cfg)
             } else {
                 extractor.extract_from_raw(&job.mono, job.width, job.height, &job.centroid_config)
-            }
-            .map(|r| r.centroids)
-            .unwrap_or_default();
+            };
+            let (centroids, extract_error): (Vec<tetra3::Centroid>, Option<String>) = match extracted {
+                Ok(r) => (r.centroids, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            };
             let extract_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
             // Focus figures ride on the same frame and centroids. A few
@@ -6101,6 +6146,7 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
 
             let out = SolveOutput {
                 centroids,
+                extract_error,
                 extract_ms,
                 solve,
                 #[cfg(feature = "focus")]
@@ -6970,4 +7016,42 @@ fn main() -> Result<()> {
     eframe::run_native("AstroViewer", options, Box::new(|cc| Ok(Box::new(ViewerApp::new(cc)))))
         .map_err(|e| anyhow::anyhow!("{}", e))?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "starsolve"))]
+mod centroid_config_tests {
+    use super::sanitize_centroid_config;
+
+    #[test]
+    fn settings_tetra3_rejects_are_repaired() {
+        let mut cfg = tetra3::CentroidExtractionConfig {
+            sigma_threshold: 0.0,
+            min_pixels: 40,
+            max_pixels: 10,
+            max_elongation: Some(0.7),
+            matched_filter_sigma: Some(f32::NAN),
+            ..Default::default()
+        };
+        sanitize_centroid_config(&mut cfg);
+        assert!(cfg.sigma_threshold > 0.0);
+        assert!(cfg.min_pixels <= cfg.max_pixels);
+        assert_eq!(cfg.max_elongation, None);
+        assert_eq!(cfg.matched_filter_sigma, None);
+    }
+
+    #[test]
+    fn valid_settings_are_left_alone() {
+        let mut cfg = tetra3::CentroidExtractionConfig {
+            sigma_threshold: 4.5,
+            min_pixels: 3,
+            max_pixels: 500,
+            max_elongation: Some(1.0),
+            matched_filter_sigma: Some(1.2),
+            ..Default::default()
+        };
+        sanitize_centroid_config(&mut cfg);
+        assert_eq!((cfg.sigma_threshold, cfg.min_pixels, cfg.max_pixels), (4.5, 3, 500));
+        assert_eq!(cfg.max_elongation, Some(1.0));
+        assert_eq!(cfg.matched_filter_sigma, Some(1.2));
+    }
 }

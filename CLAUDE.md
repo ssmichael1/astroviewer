@@ -130,6 +130,10 @@ svbony::Camera::get_image()
 - [ ] Frame recording to FITS files (stretch goal)
 - [ ] Performance profiling — ensure 30+ fps at full sensor resolution
 
+## Camera discovery threading
+
+Local SDK scans (`sources::Backend::discover_devices` for non-network backends) run on one process-lifetime thread (`sdk-scan`); callers block on a channel for the answer. **Never enumerate a vendor SDK on the main thread:** ToupTek SDK 62 pumps a CFRunLoop inside `Toupcam_EnumV2`, which re-enters winit's event handler and aborts, the same failure as the EAF SDK below.
+
 ## Focuser & Autofocus
 
 - `src/focuser/mod.rs` — the app's one focuser slot, independent of the camera. Backends implement the `FocuserDriver` trait (name, max_step, move_to, halt, poll telemetry, stop); the UI, the Focus tab and autofocus only see `Focuser`. Add an INDI or other focuser by implementing the trait.

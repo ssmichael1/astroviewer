@@ -50,8 +50,10 @@ pub enum MarkerKind {
 /// Convert tetra3rs centroid to overlay item.
 #[cfg(feature = "starsolve")]
 pub fn centroid_to_overlay(c: &tetra3::Centroid) -> OverlayItem {
-    let (semi_major, semi_minor, angle) = if let Some(cov) = c.cov {
-        cov_to_ellipse(cov)
+    // The ellipse shows the star's shape (intensity second moments), not the
+    // position covariance in `cov`, which is far smaller than a pixel.
+    let (semi_major, semi_minor, angle) = if let Some(shape) = c.shape {
+        cov_to_ellipse(shape)
     } else {
         (2.0, 2.0, 0.0)
     };

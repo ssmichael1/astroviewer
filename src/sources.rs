@@ -257,7 +257,8 @@ impl Backend {
     /// the single owner of `DiscoveredSource::backend`.
     pub fn discover_devices(&self) -> Vec<DiscoveredSource> {
         let Some(discover) = self.discover else { return Vec::new() };
-        let mut found = discover();
+        // Network scans are already run from a worker thread by the caller.
+        let mut found = if self.network { discover() } else { on_sdk_thread(discover) };
         for d in &mut found {
             d.backend = self.name;
         }
@@ -265,9 +266,44 @@ impl Backend {
     }
 }
 
+/// Run a local SDK scan on the process-lifetime `sdk-scan` thread and wait
+/// for its answer.
+///
+/// Vendor SDKs may pump a CFRunLoop while they enumerate (ToupTek's does from
+/// SDK 62). On the main thread that re-enters winit's event handler, which
+/// aborts the process. Waiting on a channel does not pump the run loop, so
+/// callers stay synchronous. One long-lived thread, not one per scan: an SDK
+/// may tie its hot-plug sources to the first scanning thread's run loop (the
+/// EAF SDK does), and a throwaway thread leaves those dangling.
+fn on_sdk_thread(scan: fn() -> Vec<DiscoveredSource>) -> Vec<DiscoveredSource> {
+    use crossbeam_channel::{bounded, unbounded, Sender};
+    use std::sync::OnceLock;
+    type Job = (fn() -> Vec<DiscoveredSource>, Sender<Vec<DiscoveredSource>>);
+    static WORKER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (job_tx, job_rx) = unbounded::<Job>();
+        std::thread::Builder::new()
+            .name("sdk-scan".into())
+            .spawn(move || {
+                for (scan, reply) in job_rx {
+                    let _ = reply.send(scan());
+                }
+            })
+            .ok()
+            .map(|_| job_tx)
+    });
+    let Some(worker) = worker else { return Vec::new() };
+    let (tx, rx) = bounded(1);
+    if worker.send((scan, tx)).is_err() {
+        return Vec::new();
+    }
+    // An error here means the scan panicked and took the thread with it.
+    rx.recv().unwrap_or_default()
+}
+
 /// Enumerate the discovery-capable backends whose `network` flag matches —
-/// startup and the Source menu's Refresh run the local ones inline and the
-/// network ones on a worker thread.
+/// startup and the Source menu's Refresh wait for the local ones (each scanned
+/// on the `sdk-scan` thread) and run the network ones on a worker thread.
 pub fn discover(network: bool) -> Vec<DiscoveredSource> {
     backends()
         .iter()

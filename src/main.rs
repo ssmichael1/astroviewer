@@ -201,17 +201,27 @@ enum CaptureState {
 struct SavedConfig {
     solver_db_path: String,
     fov_estimate_deg: f32,
-    sigma_threshold: f32,
-    min_pixels: usize,
+    /// Detection threshold as a matched-filter signal-to-noise ratio. A new
+    /// key in tetra3 0.15: the old `sigma_threshold` was a per-pixel cut on a
+    /// different scale, so a value saved by an earlier build is not carried
+    /// over.
+    #[serde(default = "default_snr_threshold")]
+    snr_threshold: f32,
+    #[serde(default = "default_psf_sigma")]
+    psf_sigma: f32,
+    #[serde(default = "default_max_pixels")]
     max_pixels: usize,
+    #[serde(default)]
     max_centroids: Option<usize>,
-    local_bg_block_size: Option<u32>,
+    #[serde(default = "default_bg_block_size")]
+    bg_block_size: u32,
+    #[serde(default = "default_max_elongation")]
     max_elongation: Option<f32>,
+    #[serde(default = "default_true")]
+    reject_hot_pixels: bool,
     #[serde(default)]
     camera_model_path: String,
-    #[serde(default)]
-    matched_filter_sigma: Option<f32>,
-    /// Use the single-pass fast extraction path (tracking mode).
+    /// Detect on the 2×2-binned frame whatever the PSF width (tracking mode).
     #[serde(default)]
     tracking_mode: bool,
     /// Run the plate-solve pipeline (centroid extraction + solving) on live frames.
@@ -221,6 +231,16 @@ struct SavedConfig {
 
 #[cfg(feature = "starsolve")]
 fn default_true() -> bool { true }
+#[cfg(feature = "starsolve")]
+fn default_snr_threshold() -> f32 { tetra3::CentroidExtractionConfig::default().sigma_threshold }
+#[cfg(feature = "starsolve")]
+fn default_psf_sigma() -> f32 { tetra3::CentroidExtractionConfig::default().psf_sigma }
+#[cfg(feature = "starsolve")]
+fn default_max_pixels() -> usize { tetra3::CentroidExtractionConfig::default().max_pixels }
+#[cfg(feature = "starsolve")]
+fn default_bg_block_size() -> u32 { tetra3::CentroidExtractionConfig::default().bg_block_size }
+#[cfg(feature = "starsolve")]
+fn default_max_elongation() -> Option<f32> { tetra3::CentroidExtractionConfig::default().max_elongation }
 
 /// Which figure the Focus tab's trend plot shows.
 #[cfg(feature = "focus")]
@@ -432,9 +452,9 @@ struct ViewerApp {
     show_star_names: bool,
     #[cfg(feature = "starsolve")]
     centroid_config: tetra3::CentroidExtractionConfig,
-    /// Extraction path: false = CCL (calibration-quality, matched filter),
-    /// true = single-pass fast path — reads each pixel once, no convolution.
-    /// Trades faint-star sensitivity for speed; right for live tracking.
+    /// Tracking mode: always detect on the frame binned 2×2. Every
+    /// full-image pass is four times cheaper, at a small cost in depth for
+    /// narrow stars; right for live tracking.
     #[cfg(feature = "starsolve")]
     tracking_mode: bool,
     /// Master switch for the whole plate-solve pipeline. Off: frames are not
@@ -481,6 +501,15 @@ struct ViewerApp {
     last_centroids: Vec<tetra3::Centroid>,
     #[cfg(feature = "starsolve")]
     last_solve: Option<tetra3::SolveResult>,
+    /// Why the last extraction returned nothing, when tetra3 rejected the
+    /// frame or the settings; shown in the Plate Solve tab instead of a
+    /// silent zero-star result.
+    #[cfg(feature = "starsolve")]
+    extract_error: Option<String>,
+    /// PSF width (Gaussian σ, px) tetra3 measured on the last frame's bright
+    /// stars; shown beside the PSF σ setting it should match.
+    #[cfg(feature = "starsolve")]
+    psf_sigma_estimate: Option<f32>,
     #[cfg(feature = "starsolve")]
     camera_model: Option<tetra3::CameraModel>,
     #[cfg(feature = "starsolve")]
@@ -881,6 +910,10 @@ impl ViewerApp {
             last_centroids: Vec::new(),
             #[cfg(feature = "starsolve")]
             last_solve: None,
+            #[cfg(feature = "starsolve")]
+            extract_error: None,
+            #[cfg(feature = "starsolve")]
+            psf_sigma_estimate: None,
             #[cfg(feature = "focus")]
             focus_history: focus::FocusHistory::new(400),
             #[cfg(feature = "focus")]
@@ -1089,14 +1122,14 @@ impl ViewerApp {
         let cfg = SavedConfig {
             solver_db_path: self.solver_db_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             fov_estimate_deg: self.fov_estimate_deg,
-            sigma_threshold: self.centroid_config.sigma_threshold,
-            min_pixels: self.centroid_config.min_pixels,
+            snr_threshold: self.centroid_config.sigma_threshold,
+            psf_sigma: self.centroid_config.psf_sigma,
             max_pixels: self.centroid_config.max_pixels,
             max_centroids: self.centroid_config.max_centroids,
-            local_bg_block_size: self.centroid_config.local_bg_block_size,
+            bg_block_size: self.centroid_config.bg_block_size,
             max_elongation: self.centroid_config.max_elongation,
+            reject_hot_pixels: self.centroid_config.reject_hot_pixels,
             camera_model_path: self.camera_model_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-            matched_filter_sigma: self.centroid_config.matched_filter_sigma,
             tracking_mode: self.tracking_mode,
             solve_enabled: self.solve_enabled,
         };
@@ -1137,13 +1170,16 @@ impl ViewerApp {
                 if (1.0..=60.0).contains(&cfg.fov_estimate_deg) {
                     self.fov_estimate_deg = cfg.fov_estimate_deg;
                 }
-                self.centroid_config.sigma_threshold = cfg.sigma_threshold;
-                self.centroid_config.min_pixels = cfg.min_pixels;
+                self.centroid_config.sigma_threshold = cfg.snr_threshold;
+                self.centroid_config.psf_sigma = cfg.psf_sigma;
                 self.centroid_config.max_pixels = cfg.max_pixels;
                 self.centroid_config.max_centroids = cfg.max_centroids;
-                self.centroid_config.local_bg_block_size = cfg.local_bg_block_size;
+                self.centroid_config.bg_block_size = cfg.bg_block_size;
                 self.centroid_config.max_elongation = cfg.max_elongation;
-                self.centroid_config.matched_filter_sigma = cfg.matched_filter_sigma;
+                self.centroid_config.reject_hot_pixels = cfg.reject_hot_pixels;
+                // A hand-edited or older file may hold values the sliders
+                // can no longer produce.
+                sanitize_centroid_config(&mut self.centroid_config);
                 self.tracking_mode = cfg.tracking_mode;
                 self.solve_enabled = cfg.solve_enabled;
 
@@ -2387,6 +2423,8 @@ impl ViewerApp {
             // busy flag is taken from it.
             if self.solve_enabled {
                 self.centroid_time_ms = out.extract_ms;
+                self.extract_error = out.extract_error;
+                self.psf_sigma_estimate = out.psf_sigma_estimate;
                 self.centroid_count = out.centroids.len();
                 self.last_centroids = out.centroids;
                 #[cfg(feature = "focus")]
@@ -4278,6 +4316,7 @@ impl ViewerApp {
                 // would otherwise keep being drawn over every new frame, and a
                 // stale lock would keep seeding FOV/attitude hints.
                 self.last_solve = None;
+                self.extract_error = None;
                 self.last_centroids.clear();
                 self.centroid_count = 0;
                 self.overlay_items.clear();
@@ -4492,24 +4531,28 @@ impl ViewerApp {
 
         // Row 1
         ui.horizontal(|ui| {
-            widgets::tip(ui, "Detection threshold in units of the local noise σ; higher keeps only brighter stars", |ui| {
-                param_label(ui, "Pix σ", &format!("{:.1}", self.centroid_config.sigma_threshold));
+            widgets::tip(ui, "Detection threshold: a star's matched-filter signal-to-noise ratio must exceed this; higher keeps only brighter stars", |ui| {
+                param_label(ui, "SNR", &format!("{:.1}", self.centroid_config.sigma_threshold));
                 ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
-                    widgets::styled_slider_bare(ui, &mut self.centroid_config.sigma_threshold, 1.0..=20.0, &pal).changed();
+                    widgets::styled_slider_bare(ui, &mut self.centroid_config.sigma_threshold, 2.0..=20.0, &pal).changed();
                 });
             });
 
-            let mut v = self.centroid_config.min_pixels as f32;
-            widgets::tip(ui, "Smallest blob (in pixels) accepted as a star; rejects hot pixels", |ui| {
-                param_label(ui, "Min px", &format!("{}", self.centroid_config.min_pixels));
+            // The measured width rides in the tooltip so the slider can be
+            // matched to the optics from a real frame.
+            let psf_tip = match self.psf_sigma_estimate {
+                Some(m) => format!("Expected star width: Gaussian σ in pixels (FWHM / 2.355). Sets the detection kernel and measurement window. Measured on the last frame: {m:.2} px"),
+                None => "Expected star width: Gaussian σ in pixels (FWHM / 2.355). Sets the detection kernel and measurement window".to_string(),
+            };
+            widgets::tip(ui, &psf_tip, |ui| {
+                param_label(ui, "PSF σ", &format!("{:.1}", self.centroid_config.psf_sigma));
                 ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
-                    widgets::styled_slider_bare(ui, &mut v, 1.0..=50.0, &pal).changed();
+                    widgets::styled_slider_bare(ui, &mut self.centroid_config.psf_sigma, 0.5..=10.0, &pal).changed();
                 });
             });
-            self.centroid_config.min_pixels = v.round() as usize;
 
             let mut v = self.centroid_config.max_pixels as f32;
-            widgets::tip(ui, "Largest blob accepted; rejects saturated stars, planets and glare (log-spaced slider)", |ui| {
+            widgets::tip(ui, "Largest region accepted; rejects trails, glare and stray-light blobs (log-spaced slider)", |ui| {
                 param_label(ui, "Max px", &format!("{}", self.centroid_config.max_pixels));
                 ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
                     widgets::styled_slider_log_bare(ui, &mut v, 10.0..=100000.0, &pal).changed();
@@ -4530,51 +4573,38 @@ impl ViewerApp {
             });
             self.centroid_config.max_centroids = if (v as usize) == 0 { None } else { Some(v.round() as usize) };
 
-            let mut v = self.centroid_config.local_bg_block_size.unwrap_or(0) as f32;
-            let val = if self.centroid_config.local_bg_block_size.is_none() { "global".into() } else { format!("{} px", v.round() as u32) };
-            widgets::tip(ui, "Local background grid cell size in pixels; 0 = one global background level", |ui| {
-                param_label(ui, "BG cell", &val);
+            let mut v = self.centroid_config.bg_block_size as f32;
+            widgets::tip(ui, "Background and noise grid cell size in pixels; roughly 1–3% of the image width", |ui| {
+                param_label(ui, "BG cell", &format!("{} px", self.centroid_config.bg_block_size));
                 ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
-                    widgets::styled_slider_bare(ui, &mut v, 0.0..=256.0, &pal).changed();
+                    widgets::styled_slider_bare(ui, &mut v, 8.0..=256.0, &pal).changed();
                 });
             });
-            self.centroid_config.local_bg_block_size = if (v as u32) == 0 { None } else { Some(v.round() as u32) };
+            self.centroid_config.bg_block_size = (v.round() as u32).max(1);
 
             let mut v = self.centroid_config.max_elongation.unwrap_or(0.0);
             let val = if self.centroid_config.max_elongation.is_none() { "off".into() } else { format!("{:.1}", v) };
-            widgets::tip(ui, "Reject blobs whose major/minor axis ratio exceeds this (trails, close doubles); below 0.5 = off", |ui| {
+            widgets::tip(ui, "Reject detections whose major/minor axis ratio exceeds this (trails, close doubles); below 1 = off", |ui| {
                 param_label(ui, "Max elong", &val);
                 ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
                     widgets::styled_slider_bare(ui, &mut v, 0.0..=10.0, &pal).changed();
                 });
             });
-            self.centroid_config.max_elongation = if v < 0.5 { None } else { Some(v) };
+            // A ratio below 1 cannot occur, and tetra3 rejects it as a limit.
+            self.centroid_config.max_elongation = if v < 1.0 { None } else { Some(v) };
         });
 
         // Row 3
         ui.horizontal(|ui| {
-            let mut v = self.centroid_config.matched_filter_sigma.unwrap_or(0.0);
-            let val = if self.centroid_config.matched_filter_sigma.is_none() { "off".into() } else { format!("{:.1}", v) };
-            widgets::tip(ui, "Matched-filter Gaussian σ (pixels) applied before detection; 0 = off. Not used in tracking mode.", |ui| {
-                param_label(ui, "Blur σ", &val);
-                // The fast path has no matched filter — disable rather than hide,
-                // so the setting visibly survives round-trips through tracking mode.
-                ui.add_enabled_ui(!self.tracking_mode, |ui| {
-                    ui.allocate_ui(egui::vec2(slider_w, widgets::CONTROL_H), |ui| {
-                        widgets::styled_slider_bare(ui, &mut v, 0.0..=5.0, &pal).changed();
-                    });
-                });
+            widgets::tip(ui, "Reject detections much narrower than the PSF (hot pixels, cosmic rays). Turn off for severely undersampled stars", |ui| {
+                widgets::styled_checkbox(ui, &mut self.centroid_config.reject_hot_pixels, "Reject hot pixels", &pal).changed();
             });
-            if !self.tracking_mode {
-                self.centroid_config.matched_filter_sigma = if v < 0.1 { None } else { Some(v) };
-            }
-
             ui.add_space(12.0);
-            widgets::tip(ui, "Single-pass fast extractor for frame-to-frame tracking: much faster, slightly less precise, no matched filter", |ui| {
+            widgets::tip(ui, "Always detect on the frame binned 2×2: every full-image pass is four times cheaper, at a small cost in depth for narrow stars. Positions are still measured on unbinned pixels", |ui| {
                 widgets::styled_checkbox(ui, &mut self.tracking_mode, "Tracking mode", &pal).changed();
             });
             ui.label(
-                egui::RichText::new("single-pass fast extraction")
+                egui::RichText::new("binned detection")
                     .size(11.0)
                     .color(pal.text_secondary),
             );
@@ -4584,15 +4614,19 @@ impl ViewerApp {
             let def = tetra3::CentroidExtractionConfig::default();
             let cfg = &mut self.centroid_config;
             match name {
-                "Pix σ" => cfg.sigma_threshold = def.sigma_threshold,
-                "Min px" => cfg.min_pixels = def.min_pixels,
+                "SNR" => cfg.sigma_threshold = def.sigma_threshold,
+                "PSF σ" => cfg.psf_sigma = def.psf_sigma,
                 "Max px" => cfg.max_pixels = def.max_pixels,
                 "Max stars" => cfg.max_centroids = def.max_centroids,
-                "BG cell" => cfg.local_bg_block_size = def.local_bg_block_size,
+                "BG cell" => cfg.bg_block_size = def.bg_block_size,
                 "Max elong" => cfg.max_elongation = def.max_elongation,
-                "Blur σ" => cfg.matched_filter_sigma = def.matched_filter_sigma,
                 _ => {}
             }
+        }
+
+        if let Some(ref err) = self.extract_error {
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(format!("Extraction failed: {err}")).color(pal.status_err));
         }
 
         // ── Solve results ───────────────────────────────────────────────────
@@ -5972,7 +6006,7 @@ struct SolveJob {
     width: u32,
     height: u32,
     centroid_config: tetra3::CentroidExtractionConfig,
-    /// Extract with the single-pass fast path instead of the CCL path.
+    /// Force detection on the 2×2-binned frame (tracking mode).
     tracking: bool,
     /// `None` when no database is loaded — the worker still extracts, so the
     /// centroid overlay and star count keep working without a solver.
@@ -6011,12 +6045,34 @@ struct SolveParams {
 #[cfg(feature = "starsolve")]
 struct SolveOutput {
     centroids: Vec<tetra3::Centroid>,
+    /// tetra3's reason when extraction failed (`centroids` is then empty).
+    extract_error: Option<String>,
+    /// PSF width tetra3 measured from the frame's bright stars.
+    psf_sigma_estimate: Option<f32>,
     extract_ms: f32,
     solve: Option<tetra3::SolveResult>,
     #[cfg(feature = "focus")]
     focus: Option<focus::FocusSample>,
     #[cfg(feature = "focus")]
     focuser: Option<(i32, bool)>,
+}
+
+/// Bring extraction settings into the range tetra3 accepts. The sliders
+/// already stay inside it; this covers settings read from a file. Limits that
+/// cannot be met are switched off rather than guessed at.
+#[cfg(feature = "starsolve")]
+fn sanitize_centroid_config(cfg: &mut tetra3::CentroidExtractionConfig) {
+    let def = tetra3::CentroidExtractionConfig::default();
+    if !cfg.sigma_threshold.is_finite() || cfg.sigma_threshold <= 0.0 {
+        cfg.sigma_threshold = def.sigma_threshold;
+    }
+    if !cfg.psf_sigma.is_finite() || cfg.psf_sigma <= 0.0 || cfg.psf_sigma > 10.0 {
+        cfg.psf_sigma = def.psf_sigma;
+    }
+    cfg.bg_block_size = cfg.bg_block_size.max(1);
+    if cfg.max_elongation.is_some_and(|v| v.is_nan() || v < 1.0) {
+        cfg.max_elongation = None;
+    }
 }
 
 /// Long-lived worker running extraction and solving off the UI thread. One
@@ -6028,34 +6084,21 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
     let (job_tx, job_rx) = bounded::<SolveJob>(1);
     let (out_tx, out_rx) = bounded::<SolveOutput>(1);
     thread::spawn(move || {
-        // Keeps the CCL path's full-frame working buffers between frames
+        // Keeps the extractor's full-frame working buffers between frames
         // instead of allocating and first-touching them per job.
         let mut extractor = tetra3::CentroidExtractor::new();
         // Ends when the app drops the job sender.
         while let Ok(job) = job_rx.recv() {
             let t0 = Instant::now();
-            // Tracking mode swaps in the single-pass fast extractor. The shared
-            // sliders map across directly; knobs the fast path doesn't have
-            // (Blur σ) are simply ignored, and its own extras (sharpness gate,
-            // saturation level) stay at their defaults.
-            let centroids: Vec<tetra3::Centroid> = if job.tracking {
-                let cfg = tetra3::FastCentroidConfig {
-                    sigma_threshold: job.centroid_config.sigma_threshold,
-                    // The fast path has no global-background option; fall back
-                    // to its default grid when the CCL slider says "global".
-                    bg_grid: job.centroid_config.local_bg_block_size.unwrap_or(64),
-                    min_pixels: job.centroid_config.min_pixels,
-                    max_pixels: job.centroid_config.max_pixels,
-                    max_centroids: job.centroid_config.max_centroids,
-                    max_elongation: job.centroid_config.max_elongation,
-                    ..Default::default()
+            // Tracking mode forces detection on the 2×2-binned frame; otherwise
+            // tetra3 bins only when the PSF is wide enough to lose nothing.
+            let mut cfg = job.centroid_config.clone();
+            cfg.detection_binning = job.tracking.then_some(2);
+            let (centroids, extract_error, psf_sigma_estimate) =
+                match extractor.extract_from_raw(&job.mono, job.width, job.height, &cfg) {
+                    Ok(r) => (r.centroids, None, r.psf_sigma_estimate),
+                    Err(e) => (Vec::new(), Some(e.to_string()), None),
                 };
-                tetra3::extract_centroids_fast(&job.mono, job.width, job.height, &cfg)
-            } else {
-                extractor.extract_from_raw(&job.mono, job.width, job.height, &job.centroid_config)
-            }
-            .map(|r| r.centroids)
-            .unwrap_or_default();
             let extract_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
             // Focus figures ride on the same frame and centroids. A few
@@ -6070,9 +6113,9 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
                         mass: c.mass.unwrap_or(0.0),
                         // The overlay ellipse axes are 3σ; undo that for the
                         // window size. The ratio is scale-free.
-                        sigma: c.cov.map(|cov| overlays::cov_to_ellipse(cov).0 / 3.0),
-                        elongation: c.cov.map(|cov| {
-                            let (a, b, _) = overlays::cov_to_ellipse(cov);
+                        sigma: c.shape.map(|m| overlays::cov_to_ellipse(m).0 / 3.0),
+                        elongation: c.shape.map(|m| {
+                            let (a, b, _) = overlays::cov_to_ellipse(m);
                             if b > 0.0 { a / b } else { f32::INFINITY }
                         }),
                     })
@@ -6101,6 +6144,8 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
 
             let out = SolveOutput {
                 centroids,
+                extract_error,
+                psf_sigma_estimate,
                 extract_ms,
                 solve,
                 #[cfg(feature = "focus")]
@@ -6970,4 +7015,55 @@ fn main() -> Result<()> {
     eframe::run_native("AstroViewer", options, Box::new(|cc| Ok(Box::new(ViewerApp::new(cc)))))
         .map_err(|e| anyhow::anyhow!("{}", e))?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "starsolve"))]
+mod centroid_config_tests {
+    use super::sanitize_centroid_config;
+
+    #[test]
+    fn settings_tetra3_rejects_are_repaired() {
+        let mut cfg = tetra3::CentroidExtractionConfig {
+            sigma_threshold: 0.0,
+            psf_sigma: 25.0,
+            bg_block_size: 0,
+            max_elongation: Some(0.7),
+            ..Default::default()
+        };
+        sanitize_centroid_config(&mut cfg);
+        assert!(cfg.sigma_threshold > 0.0);
+        assert!(cfg.psf_sigma > 0.0 && cfg.psf_sigma <= 10.0);
+        assert!(cfg.bg_block_size >= 1);
+        assert_eq!(cfg.max_elongation, None);
+    }
+
+    #[test]
+    fn valid_settings_are_left_alone() {
+        let mut cfg = tetra3::CentroidExtractionConfig {
+            sigma_threshold: 4.5,
+            psf_sigma: 2.2,
+            bg_block_size: 48,
+            max_elongation: Some(1.0),
+            ..Default::default()
+        };
+        sanitize_centroid_config(&mut cfg);
+        assert_eq!((cfg.sigma_threshold, cfg.psf_sigma, cfg.bg_block_size), (4.5, 2.2, 48));
+        assert_eq!(cfg.max_elongation, Some(1.0));
+    }
+
+    /// A config file written before tetra3 0.15 still loads, and its
+    /// threshold, which was on a different scale, is not carried over.
+    #[test]
+    fn pre_0_15_config_file_loads_with_new_defaults() {
+        let old = r#"{"solver_db_path":"","fov_estimate_deg":10.0,"sigma_threshold":12.0,
+            "min_pixels":5,"max_pixels":2000,"max_centroids":40,"local_bg_block_size":null,
+            "max_elongation":2.5,"matched_filter_sigma":0.6,"tracking_mode":true}"#;
+        let cfg: super::SavedConfig = serde_json::from_str(old).unwrap();
+        let def = tetra3::CentroidExtractionConfig::default();
+        assert_eq!(cfg.snr_threshold, def.sigma_threshold);
+        assert_eq!(cfg.psf_sigma, def.psf_sigma);
+        assert_eq!(cfg.bg_block_size, def.bg_block_size);
+        assert_eq!((cfg.max_pixels, cfg.max_centroids, cfg.max_elongation), (2000, Some(40), Some(2.5)));
+        assert!(cfg.tracking_mode && cfg.reject_hot_pixels);
+    }
 }

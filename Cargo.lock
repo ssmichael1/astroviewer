@@ -4732,6 +4732,7 @@ dependencies = [
  "tetra3",
  "toupcam",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "windows-sys 0.101.0",
  "winresource",

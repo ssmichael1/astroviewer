@@ -45,8 +45,10 @@ fn read_frame(path: &str, index: usize) -> anyhow::Result<(Vec<f32>, u32, u32)> 
                 let mut raw = vec![0u8; bytes as usize];
                 f.read_exact(&mut raw)?;
                 let px = raw
-                    .chunks_exact(2)
-                    .map(|b| (i16::from_be_bytes([b[0], b[1]]) as f64 * bscale + bzero) as f32)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| (i16::from_be_bytes(*b) as f64 * bscale + bzero) as f32)
                     .collect();
                 return Ok((px, naxis[0] as u32, naxis[1] as u32));
             }
@@ -115,16 +117,68 @@ fn main() -> anyhow::Result<()> {
         sol.rmse_rad.to_degrees() * 3600.0
     );
 
-    // As live tracking does it: the previous solution as a hint. The app uses
-    // a 2° uncertainty; narrower ones show what that costs.
+    // As live tracking does it: the previous solution as a hint. The app sets
+    // the uncertainty to a tenth of the field; the others show what a wider or
+    // narrower cone costs.
     cfg.attitude_hint = Some(sol.qicrs2cam);
-    cfg.fov_max_error_rad = Some(sol.fov_rad * 0.02);
-    for unc_deg in [2.0f32, 0.5, 0.1] {
+    cfg.fov_max_error_rad = Some(2.0_f32.to_radians());
+    let app_unc = (sol.fov_rad * 0.1).to_degrees();
+    for unc_deg in [2.0f32, 0.5, app_unc, 0.1] {
         cfg.hint_uncertainty_rad = unc_deg.to_radians();
         let (ms, hinted) = best_ms(20, || db.solve_from_centroids(&centroids, &cfg));
         match &hinted {
-            Ok(s) => println!("solve, hint ±{unc_deg:<4}°    {ms:6.2} ms   {} matched", s.num_matches),
-            Err(e) => println!("solve, hint ±{unc_deg:<4}°    {ms:6.2} ms   failed: {:?}", e.status),
+            Ok(s) => println!("solve, hint ±{unc_deg:<5.2}°   {ms:6.2} ms   {} matched", s.num_matches),
+            Err(e) => println!("solve, hint ±{unc_deg:<5.2}°   {ms:6.2} ms   failed: {:?}", e.status),
+        }
+    }
+
+    // The real case: the following frames of the recording, each hinted by
+    // the solution before it, with the app's FOV handling and timeout.
+    let ecfg = tetra3::CentroidExtractionConfig { psf_sigma, sigma_threshold: snr, ..Default::default() };
+    for unc_deg in [2.0f32, app_unc] {
+        let mut prev = sol.clone();
+        print!("  next frames ±{unc_deg:<4.2}° ");
+        for i in 1..=8 {
+            let Ok((next_px, _, _)) = read_frame(&args[1], frame + i) else { break };
+            let next = extractor
+                .extract_from_raw(&next_px, w, h, &ecfg)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .centroids;
+            let mut c = tetra3::SolveConfig::new(prev.fov_rad, w, h);
+            c.fov_max_error_rad = Some(2.0_f32.to_radians());
+            c.solve_timeout_ms = Some(10);
+            c.attitude_hint = Some(prev.qicrs2cam);
+            c.hint_uncertainty_rad = unc_deg.to_radians();
+            let (ms, r) = best_ms(5, || db.solve_from_centroids(&next, &c));
+            match r {
+                Ok(s) => {
+                    print!(" {ms:.1}ms/{}", s.num_matches);
+                    prev = s;
+                }
+                Err(e) => print!(" {ms:.1}ms/{:?}", e.status),
+            }
+        }
+        println!();
+    }
+
+    // The sky moving between frames, at the app's uncertainty: a shift inside
+    // the cone still solves from the hint, one outside falls back to blind.
+    cfg.hint_uncertainty_rad = app_unc.to_radians();
+    let px_per_deg = w as f32 / sol.fov_rad.to_degrees();
+    for shift_deg in [0.5 * app_unc, 2.0 * app_unc] {
+        let moved: Vec<tetra3::Centroid> = centroids
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                c.x += shift_deg * px_per_deg;
+                c
+            })
+            .filter(|c| c.x < w as f32 / 2.0)
+            .collect();
+        let (ms, r) = best_ms(20, || db.solve_from_centroids(&moved, &cfg));
+        match &r {
+            Ok(s) => println!("  frame moved {shift_deg:4.2}°   {ms:6.2} ms   {} matched", s.num_matches),
+            Err(e) => println!("  frame moved {shift_deg:4.2}°   {ms:6.2} ms   failed: {:?}", e.status),
         }
     }
 

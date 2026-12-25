@@ -399,6 +399,53 @@ impl LogEntry {
     fn error(msg: String) -> Self { Self::now(LogLevel::Error, msg) }
 }
 
+/// Library log messages on their way to the Log tab. Filled by
+/// [`LogTabLayer`] from whichever thread logs; drained by the UI.
+static LIBRARY_LOG: std::sync::OnceLock<Receiver<LogEntry>> = std::sync::OnceLock::new();
+
+/// Forwards tetra3's log output (database loads and builds, solver warnings)
+/// to the Log tab. It still goes to the console as well; a user who started
+/// the app from the Dock has no console to read it in.
+struct LogTabLayer(Sender<LogEntry>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogTabLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        use tracing_log::NormalizeEvent;
+        // tetra3 logs through the `log` crate; the bridge files those under
+        // one generic target and keeps the real one in the normalized view.
+        let normalized = event.normalized_metadata();
+        let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
+        let level = match *meta.level() {
+            tracing::Level::ERROR => LogLevel::Error,
+            tracing::Level::WARN => LogLevel::Warn,
+            tracing::Level::INFO => LogLevel::Info,
+            _ => return,
+        };
+        if !meta.target().starts_with("tetra3") {
+            return;
+        }
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_string();
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        if !message.0.is_empty() {
+            // A full queue drops the message rather than block the logger.
+            let _ = self.0.try_send(LogEntry::now(level, format!("tetra3: {}", message.0)));
+        }
+    }
+}
+
 // ── App ─────────────────────────────────────────────────────────────────────
 
 /// Result of an async FITS load: the path, the loaded source, and an optional precomputed background.
@@ -1806,6 +1853,11 @@ impl ViewerApp {
     fn poll_log(&mut self) {
         while let Ok(entry) = self.log_rx.try_recv() {
             self.add_log(entry);
+        }
+        if let Some(rx) = LIBRARY_LOG.get() {
+            while let Ok(entry) = rx.try_recv() {
+                self.add_log(entry);
+            }
         }
     }
 
@@ -7058,13 +7110,20 @@ fn main() -> Result<()> {
     // cameleon_genapi logs an ERROR every time it constructs an error, even for
     // ones we handle (e.g. probing chunk-backed features we then skip) — keep
     // its internal logging out; failures we care about are reported by our code.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
-                .add_directive("cameleon_genapi=off".parse().expect("valid directive")),
-        )
-        .init();
+    {
+        use tracing_subscriber::prelude::*;
+        let (library_log_tx, library_log_rx) = bounded(256);
+        let _ = LIBRARY_LOG.set(library_log_rx);
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+                    .add_directive("cameleon_genapi=off".parse().expect("valid directive")),
+            )
+            .with(tracing_subscriber::fmt::layer())
+            .with(LogTabLayer(library_log_tx))
+            .init();
+    }
     let options = eframe::NativeOptions {
         // Setting an explicit (empty) icon suppresses eframe's default behavior of
         // loading the bundled egui logo and calling setApplicationIconImage shortly

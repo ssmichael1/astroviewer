@@ -220,29 +220,37 @@ pub fn draw_overlays(
                 // Arms grow with magnification so the marks keep pace with the
                 // stars instead of shrinking to specks beside them.
                 let grow = pixels_to_screen_scale.clamp(1.0, 2.5);
+                // Line weight follows too: a hairline that reads well against
+                // a one-pixel star is lost beside a magnified one. From 1 px
+                // when the frame is shown reduced to 2 px at 2x and beyond,
+                // with the faded states brought up to nearly full strength,
+                // since zoomed in there is no crowding to avoid.
+                let zoomed = ((pixels_to_screen_scale - 0.75) / 1.25).clamp(0.0, 1.0);
+                let line = stroke_scale * (1.0 + zoomed);
+                let fade = |at_fit: f32| at_fit + (0.95 - at_fit) * zoomed;
 
                 // The shape ellipse, once it is large enough to clear the star.
                 let clear = CLEAR_RADIUS * stroke_scale;
                 let r0 = if smin >= ELLIPSE_MIN_RADIUS * stroke_scale {
                     let (color, width) = match mark {
                         CentroidMark::Unmatched => (colors.unmatched, 1.5),
-                        CentroidMark::Faint => (colors.dim.gamma_multiply(0.45), 1.0),
+                        CentroidMark::Faint => (colors.dim.gamma_multiply(fade(0.45)), 1.0),
                         _ => (by_brightness, 1.0),
                     };
-                    draw_ellipse(painter, center, smaj, smin, *angle, color, width * stroke_scale);
+                    draw_ellipse(painter, center, smaj, smin, *angle, color, width * line);
                     // Crosses start outside the ellipse.
                     smaj + 2.0 * stroke_scale
                 } else {
                     // Zoomed out: a mark that stays off the star stands in.
                     match mark {
                         CentroidMark::Plain => {
-                            painter.circle_stroke(center, clear, Stroke::new(stroke_scale, by_brightness));
+                            painter.circle_stroke(center, clear, Stroke::new(line, by_brightness));
                         }
                         CentroidMark::Unmatched => {
-                            painter.circle_stroke(center, clear, Stroke::new(stroke_scale, colors.unmatched));
+                            painter.circle_stroke(center, clear, Stroke::new(line, colors.unmatched));
                         }
                         CentroidMark::Faint => {
-                            let stroke = Stroke::new(stroke_scale, colors.dim.gamma_multiply(0.6));
+                            let stroke = Stroke::new(line, colors.dim.gamma_multiply(fade(0.6)));
                             gapped_arms(painter, center, clear, 1.5 * stroke_scale, &[(-1.0, 0.0), (1.0, 0.0)], stroke);
                         }
                         CentroidMark::Solved | CentroidMark::Identified => {}
@@ -254,11 +262,11 @@ pub fn draw_overlays(
                     CentroidMark::Solved => {
                         // Brightness-colored like every other centroid mark:
                         // the shape says "solved", not a second hue.
-                        let stroke = Stroke::new(stroke_scale, by_brightness);
+                        let stroke = Stroke::new(line, by_brightness);
                         gapped_arms(painter, center, r0, 2.5 * grow * stroke_scale, &UPRIGHT, stroke);
                     }
                     CentroidMark::Identified => {
-                        let stroke = Stroke::new(stroke_scale, by_brightness.gamma_multiply(0.55));
+                        let stroke = Stroke::new(line, by_brightness.gamma_multiply(fade(0.55)));
                         gapped_arms(painter, center, r0, 2.0 * grow * stroke_scale, &DIAGONAL, stroke);
                     }
                     _ => {}

@@ -443,6 +443,8 @@ struct ViewerApp {
 
     // Overlay system
     overlay_items: Vec<overlays::OverlayItem>,
+    /// True while the hide-overlays key is held.
+    overlays_hidden: bool,
     #[cfg(feature = "starsolve")]
     show_centroids: bool,
     #[cfg(feature = "starsolve")]
@@ -866,6 +868,7 @@ impl ViewerApp {
             hist_rgb: true,
             hist_x_range: HistXRange::Data,
             overlay_items: Vec::new(),
+            overlays_hidden: false,
             #[cfg(feature = "starsolve")]
             show_centroids: false,
             #[cfg(feature = "starsolve")]
@@ -2567,16 +2570,13 @@ impl ViewerApp {
                     .as_ref()
                     .filter(|_| self.show_matched_stars)
                     .map(|f| f.states.as_slice());
-                let mut items: Vec<overlays::OverlayItem> = Vec::new();
-                let mut marks: Vec<overlays::OverlayItem> = Vec::new();
-                for (i, c) in self.last_centroids.iter().take(MAX_CENTROID_OVERLAYS).enumerate() {
-                    let state = states.and_then(|s| s.get(i)).copied();
-                    let (item, mark) = overlays::centroid_overlay(c, state);
-                    items.push(item);
-                    marks.extend(mark);
-                }
-                // Marks go after every ellipse so they are never painted over.
-                items.append(&mut marks);
+                let items: Vec<overlays::OverlayItem> = self
+                    .last_centroids
+                    .iter()
+                    .take(MAX_CENTROID_OVERLAYS)
+                    .enumerate()
+                    .map(|(i, c)| overlays::centroid_overlay(c, states.and_then(|s| s.get(i)).copied()))
+                    .collect();
                 self.overlay_items = items;
             } else {
                 self.overlay_items.clear();
@@ -4339,7 +4339,7 @@ impl ViewerApp {
                 }
             }
             // Overlay switches live beside the pipeline that produces them.
-            widgets::tip(ui, "Ellipses at extracted star centroids, cyan (faint) to yellow (bright)", |ui| {
+            widgets::tip(ui, "Marks at extracted star centroids, cyan (faint) to yellow (bright); zoom in for the shape ellipse. Hold H to hide all overlays", |ui| {
                 widgets::styled_checkbox(ui, &mut self.show_centroids, "Centroids", &pal).changed();
             });
             widgets::tip(
@@ -4347,8 +4347,9 @@ impl ViewerApp {
                 "Mark each centroid by what the catalog says about it:\n\
                  +  used in the solve\n\
                  ×  catalog star, not used in the solve\n\
-                 amber  bright, but no catalog star there\n\
-                 faded  faint, no catalog star found",
+                 amber ring  bright, but no catalog star there\n\
+                 side ticks  faint, no catalog star found\n\
+                 Hold H to hide all overlays",
                 |ui| {
                 widgets::styled_checkbox(ui, &mut self.show_matched_stars, "Matched", &pal).changed();
             });
@@ -5347,6 +5348,9 @@ const SC_FRAME_PREV: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::
 const SC_FRAME_NEXT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Period);
 const SC_SIDE_PANEL: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::S);
 const SC_BOTTOM_PANEL: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::B);
+/// Held, not toggled: overlays are hidden while this key is down, to blink
+/// between the marks and the stars under them.
+const KEY_HIDE_OVERLAYS: egui::Key = egui::Key::H;
 
 // ── Main update loop ────────────────────────────────────────────────────────
 
@@ -5444,6 +5448,7 @@ impl eframe::App for ViewerApp {
         // ones stay quiet while any widget has keyboard focus (text fields,
         // drag values) so typing never trips them.
         let typing = ctx.egui_wants_keyboard_input();
+        self.overlays_hidden = !typing && ctx.input(|i| i.key_down(KEY_HIDE_OVERLAYS));
         let (sc_open, sc_connect, sc_quit, sc_side, sc_bottom, sc_play, sc_record) = ctx.input_mut(|i| (
             i.consume_shortcut(&SC_OPEN),
             i.consume_shortcut(&SC_CONNECT),
@@ -5979,7 +5984,7 @@ impl eframe::App for ViewerApp {
             )
             .show(ui, |ui| {
             if let Some(frame) = &self.current_frame {
-                let resp = self.image_viewer.show(ui, &frame.mono, self.frame_serial, frame.width, frame.height, &self.display_params, &self.colormap, &self.overlay_items);
+                let resp = self.image_viewer.show(ui, &frame.mono, self.frame_serial, frame.width, frame.height, &self.display_params, &self.colormap, if self.overlays_hidden { &[] } else { &self.overlay_items });
                 self.cursor_pixel = resp.hovered_pixel;
                 self.cursor_value = resp.hovered_value;
             } else {
@@ -6766,7 +6771,7 @@ impl ViewerApp {
 
         let title = format!("Zoom  ({},{})–({},{})  {}×{}", x0, y0, x1, y1, roi_w, roi_h);
         let mut open = true;
-        let overlay_items = self.overlay_items.clone();
+        let overlay_items = if self.overlays_hidden { Vec::new() } else { self.overlay_items.clone() };
         let img_w = frame.width as f32;
         let img_h = frame.height as f32;
         let img_cx = img_w / 2.0;

@@ -18,8 +18,8 @@ pub enum OverlayItem {
         semi_minor: f32,
         /// Rotation angle of major axis (radians, from +X axis)
         angle: f32,
-        /// How the ellipse is drawn, from the catalog comparison.
-        tone: CentroidTone,
+        /// What the catalog comparison found, which picks the symbol.
+        mark: CentroidMark,
     },
     /// Catalog star projected onto image (from plate solve)
     CatalogStar {
@@ -37,18 +37,37 @@ pub enum OverlayItem {
     },
 }
 
-/// Emphasis of a centroid ellipse.
+/// What is known about a centroid, which picks its symbol.
+///
+/// Every symbol is drawn clear of the star: nothing is painted within
+/// [`CLEAR_RADIUS`] screen pixels of the centroid, so a star one or two
+/// pixels wide stays visible under its mark. The shape ellipse is added only
+/// once the view is zoomed in far enough for it to clear the star as well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[allow(dead_code)]
-pub enum CentroidTone {
-    /// Brightness-colored, as when there is no solution to compare against.
+pub enum CentroidMark {
+    /// No catalog comparison (no solution, or the matched overlay is off):
+    /// a thin brightness-colored ring.
     #[default]
-    Normal,
-    /// Bright but absent from the catalog: drawn in the warning color.
-    Warn,
-    /// Faint and not found in the catalog: drawn thin and faded.
-    Faded,
+    Plain,
+    /// Used in the solve: an upright cross.
+    Solved,
+    /// A catalog star the solve did not use: a fainter diagonal cross.
+    Identified,
+    /// Bright but absent from the catalog: a ring in the warning color.
+    Unmatched,
+    /// Faint and not found in the catalog: two faded side ticks.
+    Faint,
 }
+
+/// Radius, in screen pixels, around a centroid that no symbol paints into.
+pub const CLEAR_RADIUS: f32 = 3.0;
+
+/// The shape ellipse is drawn once its minor axis reaches this many screen
+/// pixels; below that it would sit on the star it describes. Equal to the
+/// clear radius, so the ellipse takes over exactly where the fixed-size
+/// marks would start to look small against the magnified star.
+pub const ELLIPSE_MIN_RADIUS: f32 = CLEAR_RADIUS;
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -82,40 +101,30 @@ pub fn centroid_to_overlay(c: &tetra3::Centroid) -> OverlayItem {
         semi_major,
         semi_minor,
         angle,
-        tone: CentroidTone::Normal,
+        mark: CentroidMark::Plain,
     }
 }
 
-/// A centroid's ellipse and, where the catalog comparison calls for one, the
-/// mark drawn over it. `state` is `None` when there is nothing to compare
-/// against (no solution, or the matched overlay is off).
+/// A centroid's overlay item, marked by what the catalog comparison found.
+/// `state` is `None` when there is nothing to compare against (no solution,
+/// or the matched overlay is off).
 #[cfg(feature = "starsolve")]
 pub fn centroid_overlay(
     c: &tetra3::Centroid,
     state: Option<crate::starmatch::CentroidState>,
-) -> (OverlayItem, Option<OverlayItem>) {
+) -> OverlayItem {
     use crate::starmatch::CentroidState as S;
     let mut item = centroid_to_overlay(c);
-    let OverlayItem::Centroid { x, y, semi_major, tone, .. } = &mut item else {
-        return (item, None);
-    };
-    // Gap sized to clear the centroid ellipse so the star core stays unobscured.
-    let gap = (*semi_major * 1.5).max(3.0);
-    let kind = match state {
-        Some(S::Solved) => Some(MarkerKind::GappedCrosshair(gap)),
-        Some(S::Identified) => Some(MarkerKind::GappedSaltire(gap)),
-        Some(S::Unmatched) => {
-            *tone = CentroidTone::Warn;
-            None
-        }
-        Some(S::Faint) => {
-            *tone = CentroidTone::Faded;
-            None
-        }
-        None => None,
-    };
-    let mark = kind.map(|kind| OverlayItem::Marker { x: *x, y: *y, kind, label: None });
-    (item, mark)
+    if let OverlayItem::Centroid { mark, .. } = &mut item {
+        *mark = match state {
+            Some(S::Solved) => CentroidMark::Solved,
+            Some(S::Identified) => CentroidMark::Identified,
+            Some(S::Unmatched) => CentroidMark::Unmatched,
+            Some(S::Faint) => CentroidMark::Faint,
+            None => CentroidMark::Plain,
+        };
+    }
+    item
 }
 
 /// Extract ellipse parameters from a 2x2 covariance matrix.
@@ -193,7 +202,7 @@ pub fn draw_overlays(
 ) {
     for item in items {
         match item {
-            OverlayItem::Centroid { x, y, mass, semi_major, semi_minor, angle, tone } => {
+            OverlayItem::Centroid { x, y, mass, semi_major, semi_minor, angle, mark } => {
                 let center = to_screen(*x, *y);
 
                 // Color based on brightness: dim=cyan → bright=yellow
@@ -202,17 +211,58 @@ pub fn draw_overlays(
                 } else {
                     0.5
                 };
-                let (color, width) = match tone {
-                    CentroidTone::Normal => (lerp_color(colors.dim, colors.bright, t), 1.5),
-                    CentroidTone::Warn => (colors.unmatched, 1.5),
-                    CentroidTone::Faded => (colors.dim.gamma_multiply(0.45), 1.0),
-                };
+                let by_brightness = lerp_color(colors.dim, colors.bright, t);
 
                 // Scale ellipse axes from image pixels to screen pixels
                 let smaj = *semi_major * pixels_to_screen_scale;
                 let smin = *semi_minor * pixels_to_screen_scale;
 
-                draw_ellipse(painter, center, smaj.max(2.0), smin.max(2.0), *angle, color, width * stroke_scale);
+                // Arms grow with magnification so the marks keep pace with the
+                // stars instead of shrinking to specks beside them.
+                let grow = pixels_to_screen_scale.clamp(1.0, 2.5);
+
+                // The shape ellipse, once it is large enough to clear the star.
+                let clear = CLEAR_RADIUS * stroke_scale;
+                let r0 = if smin >= ELLIPSE_MIN_RADIUS * stroke_scale {
+                    let (color, width) = match mark {
+                        CentroidMark::Unmatched => (colors.unmatched, 1.5),
+                        CentroidMark::Faint => (colors.dim.gamma_multiply(0.45), 1.0),
+                        _ => (by_brightness, 1.0),
+                    };
+                    draw_ellipse(painter, center, smaj, smin, *angle, color, width * stroke_scale);
+                    // Crosses start outside the ellipse.
+                    smaj + 2.0 * stroke_scale
+                } else {
+                    // Zoomed out: a mark that stays off the star stands in.
+                    match mark {
+                        CentroidMark::Plain => {
+                            painter.circle_stroke(center, clear, Stroke::new(stroke_scale, by_brightness));
+                        }
+                        CentroidMark::Unmatched => {
+                            painter.circle_stroke(center, clear, Stroke::new(stroke_scale, colors.unmatched));
+                        }
+                        CentroidMark::Faint => {
+                            let stroke = Stroke::new(stroke_scale, colors.dim.gamma_multiply(0.6));
+                            gapped_arms(painter, center, clear, 1.5 * stroke_scale, &[(-1.0, 0.0), (1.0, 0.0)], stroke);
+                        }
+                        CentroidMark::Solved | CentroidMark::Identified => {}
+                    }
+                    clear
+                };
+
+                match mark {
+                    CentroidMark::Solved => {
+                        // Brightness-colored like every other centroid mark:
+                        // the shape says "solved", not a second hue.
+                        let stroke = Stroke::new(stroke_scale, by_brightness);
+                        gapped_arms(painter, center, r0, 2.5 * grow * stroke_scale, &UPRIGHT, stroke);
+                    }
+                    CentroidMark::Identified => {
+                        let stroke = Stroke::new(stroke_scale, by_brightness.gamma_multiply(0.55));
+                        gapped_arms(painter, center, r0, 2.0 * grow * stroke_scale, &DIAGONAL, stroke);
+                    }
+                    _ => {}
+                }
             }
             OverlayItem::CatalogStar { x, y, name, mag } => {
                 let center = to_screen(*x, *y);
@@ -240,41 +290,14 @@ pub fn draw_overlays(
                     MarkerKind::GappedCrosshair(gap) => {
                         // Inner radius tracks image zoom but never shrinks below a
                         // legible gap; arms extend a fixed screen length beyond it.
-                        // Kept faint on purpose — the centroid dot already marks the
-                        // star; this only needs to whisper "matched".
-                        let r0 = (gap * pixels_to_screen_scale).max(2.5 * stroke_scale);
-                        let r1 = r0 + 4.0 * stroke_scale;
-                        let stroke = Stroke::new(
-                            1.0 * stroke_scale,
-                            colors.matched.gamma_multiply(0.55),
-                        );
-                        for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                            painter.line_segment(
-                                [
-                                    Pos2::new(center.x + dx * r0, center.y + dy * r0),
-                                    Pos2::new(center.x + dx * r1, center.y + dy * r1),
-                                ],
-                                stroke,
-                            );
-                        }
+                        let r0 = (gap * pixels_to_screen_scale).max(CLEAR_RADIUS * stroke_scale);
+                        let stroke = Stroke::new(stroke_scale, colors.matched.gamma_multiply(0.55));
+                        gapped_arms(painter, center, r0, 4.0 * stroke_scale, &UPRIGHT, stroke);
                     }
                     MarkerKind::GappedSaltire(gap) => {
-                        let r0 = (gap * pixels_to_screen_scale).max(2.5 * stroke_scale);
-                        let r1 = r0 + 3.0 * stroke_scale;
-                        let stroke = Stroke::new(
-                            1.0 * stroke_scale,
-                            colors.matched.gamma_multiply(0.4),
-                        );
-                        let d = std::f32::consts::FRAC_1_SQRT_2;
-                        for (dx, dy) in [(-d, -d), (d, -d), (-d, d), (d, d)] {
-                            painter.line_segment(
-                                [
-                                    Pos2::new(center.x + dx * r0, center.y + dy * r0),
-                                    Pos2::new(center.x + dx * r1, center.y + dy * r1),
-                                ],
-                                stroke,
-                            );
-                        }
+                        let r0 = (gap * pixels_to_screen_scale).max(CLEAR_RADIUS * stroke_scale);
+                        let stroke = Stroke::new(stroke_scale, colors.matched.gamma_multiply(0.4));
+                        gapped_arms(painter, center, r0, 3.0 * stroke_scale, &DIAGONAL, stroke);
                     }
                     MarkerKind::Circle(r) => {
                         painter.circle_stroke(center, *r, Stroke::new(1.0, colors.label));
@@ -316,6 +339,27 @@ pub fn draw_overlays(
                 }
             }
         }
+    }
+}
+
+const UPRIGHT: [(f32, f32); 4] = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)];
+const DIAGONAL: [(f32, f32); 4] = {
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    [(-d, -d), (d, -d), (-d, d), (d, d)]
+};
+
+/// Short arms pointing outward along `dirs`, starting `r0` from `center` and
+/// `len` long, so the center itself is left untouched.
+fn gapped_arms(painter: &egui::Painter, center: Pos2, r0: f32, len: f32, dirs: &[(f32, f32)], stroke: Stroke) {
+    let r1 = r0 + len;
+    for &(dx, dy) in dirs {
+        painter.line_segment(
+            [
+                Pos2::new(center.x + dx * r0, center.y + dy * r0),
+                Pos2::new(center.x + dx * r1, center.y + dy * r1),
+            ],
+            stroke,
+        );
     }
 }
 

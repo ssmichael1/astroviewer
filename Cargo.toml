@@ -27,7 +27,7 @@ svbony = { version = "0.1", features = ["image"], optional = true }
 toupcam = { version = "0.1.0", features = ["image"], optional = true }
 # ZWO EAF electronic focuser (USB).
 zwo-eaf = { version = "0.1.0", optional = true }
-tetra3 = { version = "0.14", features = [
+tetra3 = { version = "0.15", features = [
     "image",
     "parallel",
 ], optional = true }

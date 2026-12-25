@@ -37,6 +37,94 @@ impl Histogram {
     }
 }
 
+/// Display settings that show a frame's faint content: limits bracketing the
+/// sky background and the bulk of the stars, and an asinh stretch pivoted on
+/// the background.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoStretch {
+    pub min: f32,
+    pub max: f32,
+    /// Asinh softening.
+    pub alpha: f32,
+    /// Asinh pivot: the sky background.
+    pub offset: f32,
+}
+
+/// Where the black point sits, in background sigmas below the median: far
+/// enough that the noise is not clipped to black.
+const BLACK_SIGMAS: f32 = 2.8;
+/// The white point is the 99.9th percentile, so all but the brightest star
+/// cores spread across the range — but never closer than this many sigmas
+/// above the median, or a frame with few stars would stretch pure noise.
+const WHITE_PERCENTILE: f32 = 0.999;
+const WHITE_MIN_SIGMAS: f32 = 5.0;
+/// Display level the background is brought up to when the range is wide
+/// enough for the asinh stretch to matter.
+const BACKGROUND_LEVEL: f32 = 0.2;
+/// Bounds of the alpha control.
+const ALPHA_RANGE: (f32, f32) = (0.1, 1000.0);
+
+impl Histogram {
+    /// Robust background level and noise: the median, and half the spread
+    /// between the 16th and 84th percentiles (one sigma for a Gaussian, and
+    /// unmoved by the small fraction of pixels that are stars).
+    pub fn background(&self) -> (f32, f32) {
+        let median = self.percentile(0.5);
+        let sigma = 0.5 * (self.percentile(0.8413) - self.percentile(0.1587));
+        (median, sigma.max(0.0))
+    }
+
+    /// Limits and stretch that make the frame's faint content visible, or
+    /// `None` for an empty or constant frame.
+    pub fn auto_stretch(&self) -> Option<AutoStretch> {
+        if self.counts.iter().all(|&c| c == 0) || self.data_max.partial_cmp(&self.data_min) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let (median, sigma) = self.background();
+        // A histogram bin is the finest noise it can resolve.
+        let bin = (self.edges.last()? - self.edges.first()?) / self.counts.len().max(1) as f32;
+        let sigma = sigma.max(0.25 * bin);
+
+        let min = (median - BLACK_SIGMAS * sigma).max(self.data_min);
+        let max = self
+            .percentile(WHITE_PERCENTILE)
+            .max(median + WHITE_MIN_SIGMAS * sigma)
+            .min(self.data_max);
+        if max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let pivot = ((median - min) / (max - min)).clamp(0.0, 1.0);
+        Some(AutoStretch { min, max, alpha: asinh_alpha_for_level(pivot, BACKGROUND_LEVEL), offset: median })
+    }
+}
+
+/// Asinh softening that displays the pivot (at normalized position `pivot`
+/// in the display range) at `level`.
+///
+/// The stretch maps the pivot to `asinh(αo) / (asinh(α(1−o)) + asinh(αo))`,
+/// which rises from `o` as α grows, toward one half. A pivot already at or
+/// above `level` needs no lift and gets the gentlest setting.
+pub fn asinh_alpha_for_level(pivot: f32, level: f32) -> f32 {
+    let shown = |alpha: f32| {
+        let a = (alpha * pivot).asinh();
+        a / ((alpha * (1.0 - pivot)).asinh() + a)
+    };
+    let (lo, hi) = ALPHA_RANGE;
+    if !(pivot > 0.0 && pivot < 1.0) || shown(lo) >= level {
+        return lo;
+    }
+    if shown(hi) <= level {
+        return hi;
+    }
+    // Bisect in log space: the control is logarithmic and so is the response.
+    let (mut lo, mut hi) = (lo.ln(), hi.ln());
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if shown(mid.exp()) < level { lo = mid } else { hi = mid }
+    }
+    (0.5 * (lo + hi)).exp()
+}
+
 /// A pixel type the histogram/stats routines can run over natively. Integer
 /// (`u16`) frames run without a widening `f32` copy; the conversions used here
 /// (`u16 as f32`, `u16 as f64`) are exact, so the `u16` path produces results
@@ -184,6 +272,85 @@ pub fn compute_histogram_and_stats<T: HistPixel>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sky-like frame: Gaussian-ish background plus a sprinkling of stars.
+    fn sky(median: f32, sigma: f32, stars: usize) -> Vec<f32> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f32 / (1u64 << 53) as f32
+        };
+        let mut px: Vec<f32> = (0..200_000)
+            .map(|_| {
+                // Sum of 12 uniforms: variance 1, close enough to Gaussian.
+                let g: f32 = (0..12).map(|_| uniform()).sum::<f32>() - 6.0;
+                median + sigma * g
+            })
+            .collect();
+        for (i, p) in px.iter_mut().take(stars).enumerate() {
+            *p = median + 50.0 * sigma + 400.0 * i as f32;
+        }
+        px
+    }
+
+    #[test]
+    fn auto_stretch_brackets_the_background() {
+        let (median, sigma) = (1400.0, 20.0);
+        // 100 star pixels in 200k: 0.05%, as on a real frame.
+        let data = sky(median, sigma, 100);
+        let hist = compute_histogram(&data, NUM_BINS, 0.0, 65535.0);
+        let (m, s) = hist.background();
+        assert!((m - median).abs() < 4.0, "median {m}");
+        assert!((s - sigma).abs() < 5.0, "sigma {s}");
+
+        let st = hist.auto_stretch().expect("a stretch");
+        // Black just under the noise, white well above it but far below the
+        // star peaks, pivot on the background.
+        assert!(st.min < median - 2.0 * sigma && st.min > median - 4.0 * sigma, "min {}", st.min);
+        assert!(st.max > median + 4.0 * sigma && st.max < median + 200.0 * sigma, "max {}", st.max);
+        assert!((st.offset - median).abs() < 4.0);
+        assert!((0.1..=1000.0).contains(&st.alpha));
+    }
+
+    /// With no stars the white point must not collapse onto the noise.
+    #[test]
+    fn auto_stretch_without_stars_keeps_headroom() {
+        let data = sky(1400.0, 20.0, 0);
+        let hist = compute_histogram(&data, NUM_BINS, 0.0, 65535.0);
+        let st = hist.auto_stretch().expect("a stretch");
+        let (m, s) = hist.background();
+        // Five sigmas up, or the brightest pixel if the frame ends sooner.
+        assert!(st.max >= (m + 4.9 * s).min(hist.data_max), "max {}", st.max);
+        assert!(st.max > 1400.0 + 3.5 * 20.0, "max {}", st.max);
+    }
+
+    #[test]
+    fn auto_stretch_declines_a_constant_frame() {
+        let hist = compute_histogram(&[500.0f32; 1000], NUM_BINS, 0.0, 65535.0);
+        assert_eq!(hist.auto_stretch(), None);
+        let empty: [f32; 0] = [];
+        assert_eq!(compute_histogram(&empty, NUM_BINS, 0.0, 65535.0).auto_stretch(), None);
+    }
+
+    #[test]
+    fn asinh_alpha_lifts_a_low_pivot_to_the_level() {
+        let shown = |alpha: f32, o: f32| {
+            let a = (alpha * o).asinh();
+            a / ((alpha * (1.0 - o)).asinh() + a)
+        };
+        for o in [0.01f32, 0.05, 0.15] {
+            let alpha = asinh_alpha_for_level(o, 0.2);
+            assert!((shown(alpha, o) - 0.2).abs() < 1e-3, "pivot {o}: alpha {alpha}");
+        }
+        // Already bright enough, or unusable: the gentlest setting.
+        assert_eq!(asinh_alpha_for_level(0.33, 0.2), 0.1);
+        assert_eq!(asinh_alpha_for_level(0.0, 0.2), 0.1);
+        assert_eq!(asinh_alpha_for_level(f32::NAN, 0.2), 0.1);
+        // Too low to reach: pinned at the top of the control.
+        assert_eq!(asinh_alpha_for_level(1e-6, 0.2), 1000.0);
+    }
 
     /// The fused pass must reproduce the separate histogram/stats functions.
     fn assert_matches(data: &[f32], num_bins: usize, lo: f32, hi: f32) {

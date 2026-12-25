@@ -1851,6 +1851,23 @@ impl ViewerApp {
         self.colormap = Colormap::new(all[(i + 1) % all.len()]);
     }
 
+    /// One-shot "best view": set manual limits around the sky background and
+    /// the bulk of the stars, with an asinh stretch pivoted on the background.
+    /// Deliberately not a scale mode: a stretch recomputed every frame makes a
+    /// live view flicker, and the result is a starting point to adjust.
+    fn auto_stretch(&mut self) {
+        let Some(st) = self.current_frame.as_ref().and_then(|f| f.hist.auto_stretch()) else {
+            return;
+        };
+        self.scale_mode = ScaleMode::Manual;
+        let dp = &mut self.display_params;
+        dp.scale_min = st.min;
+        dp.scale_max = st.max;
+        dp.transfer = imageview::TransferFn::Asinh;
+        dp.gamma = st.alpha;
+        dp.asinh_offset = st.offset;
+    }
+
     fn cycle_scale_mode(&mut self) {
         let all = ScaleMode::ALL;
         let i = all.iter().position(|&(m, _)| m == self.scale_mode).unwrap_or(0);
@@ -2772,6 +2789,12 @@ impl ViewerApp {
             });
             ui.horizontal(|ui| {
                 ui.add_space(label_w + 8.0);
+                let tip = "Set the limits and stretch for the best view of this frame (T): \
+                           black just under the sky background, white at the 99.9th percentile, \
+                           asinh pivoted on the background. Switches Scale to Manual; adjust from there.";
+                if widgets::tip(ui, tip, |ui| widgets::styled_button(ui, "Auto Stretch", &pal).clicked()) {
+                    self.auto_stretch();
+                }
                 let reset_label = match self.display_params.transfer {
                     imageview::TransferFn::Linear => "Reset Gamma",
                     imageview::TransferFn::Asinh => "Reset Alpha",
@@ -5319,6 +5342,7 @@ const SC_AXES: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifi
 const SC_COLORBAR: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::C);
 const SC_COLORMAP: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::M);
 const SC_SCALE_MODE: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::D);
+const SC_AUTO_STRETCH: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::T);
 const SC_FRAME_PREV: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Comma);
 const SC_FRAME_NEXT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Period);
 const SC_SIDE_PANEL: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::S);
@@ -5431,7 +5455,7 @@ impl eframe::App for ViewerApp {
         ));
         // View and playback keys: bare, so quiet while typing.
         if !typing {
-            let (zin, zout, zfit, zact, axes, cbar, cmap, smode, prev, next) = ctx.input_mut(|i| (
+            let (zin, zout, zfit, zact, axes, cbar, cmap, smode, stretch, prev, next) = ctx.input_mut(|i| (
                 i.consume_shortcut(&SC_ZOOM_IN) || i.consume_shortcut(&SC_ZOOM_IN_PLUS),
                 i.consume_shortcut(&SC_ZOOM_OUT),
                 i.consume_shortcut(&SC_ZOOM_FIT),
@@ -5440,6 +5464,7 @@ impl eframe::App for ViewerApp {
                 i.consume_shortcut(&SC_COLORBAR),
                 i.consume_shortcut(&SC_COLORMAP),
                 i.consume_shortcut(&SC_SCALE_MODE),
+                i.consume_shortcut(&SC_AUTO_STRETCH),
                 i.consume_shortcut(&SC_FRAME_PREV),
                 i.consume_shortcut(&SC_FRAME_NEXT),
             ));
@@ -5451,6 +5476,7 @@ impl eframe::App for ViewerApp {
             if cbar { self.display_params.show_colorbar = !self.display_params.show_colorbar; }
             if cmap { self.cycle_colormap(); }
             if smode { self.cycle_scale_mode(); }
+            if stretch { self.auto_stretch(); }
             if prev { self.fits_step(-1); }
             if next { self.fits_step(1); }
         }
@@ -5543,6 +5569,10 @@ impl eframe::App for ViewerApp {
                             ui.separator();
                             if ui.add(egui::Button::new("Next Scale Mode").shortcut_text(ctx.format_shortcut(&SC_SCALE_MODE))).clicked() {
                                 self.cycle_scale_mode();
+                            }
+                            if ui.add(egui::Button::new("Auto Stretch").shortcut_text(ctx.format_shortcut(&SC_AUTO_STRETCH))).clicked() {
+                                self.auto_stretch();
+                                ui.close();
                             }
                         });
                         ui.menu_button("Transfer Function", |ui| {

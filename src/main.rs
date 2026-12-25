@@ -18,6 +18,8 @@ mod imageview;
 mod overlays;
 mod pixels;
 mod sources;
+#[cfg(feature = "starsolve")]
+mod starmatch;
 mod wcs;
 mod widgets;
 
@@ -221,9 +223,6 @@ struct SavedConfig {
     reject_hot_pixels: bool,
     #[serde(default)]
     camera_model_path: String,
-    /// Detect on the 2×2-binned frame whatever the PSF width (tracking mode).
-    #[serde(default)]
-    tracking_mode: bool,
     /// Run the plate-solve pipeline (centroid extraction + solving) on live frames.
     #[serde(default = "default_true")]
     solve_enabled: bool,
@@ -452,11 +451,6 @@ struct ViewerApp {
     show_star_names: bool,
     #[cfg(feature = "starsolve")]
     centroid_config: tetra3::CentroidExtractionConfig,
-    /// Tracking mode: always detect on the frame binned 2×2. Every
-    /// full-image pass is four times cheaper, at a small cost in depth for
-    /// narrow stars; right for live tracking.
-    #[cfg(feature = "starsolve")]
-    tracking_mode: bool,
     /// Master switch for the whole plate-solve pipeline. Off: frames are not
     /// sent to the worker at all — no centroid extraction, no solving, no
     /// overlays — so the per-frame CPU cost disappears entirely.
@@ -501,6 +495,10 @@ struct ViewerApp {
     last_centroids: Vec<tetra3::Centroid>,
     #[cfg(feature = "starsolve")]
     last_solve: Option<tetra3::SolveResult>,
+    /// Catalog identification of every centroid in `last_centroids`, from the
+    /// same frame's solve; `None` when that frame did not solve.
+    #[cfg(feature = "starsolve")]
+    last_field_match: Option<starmatch::FieldMatch>,
     /// Why the last extraction returned nothing, when tetra3 rejected the
     /// frame or the settings; shown in the Plate Solve tab instead of a
     /// silent zero-star result.
@@ -877,7 +875,6 @@ impl ViewerApp {
             #[cfg(feature = "starsolve")]
             centroid_config: tetra3::CentroidExtractionConfig::default(),
             #[cfg(feature = "starsolve")]
-            tracking_mode: false,
             #[cfg(feature = "starsolve")]
             solve_enabled: true,
             #[cfg(feature = "starsolve")]
@@ -910,6 +907,8 @@ impl ViewerApp {
             last_centroids: Vec::new(),
             #[cfg(feature = "starsolve")]
             last_solve: None,
+            #[cfg(feature = "starsolve")]
+            last_field_match: None,
             #[cfg(feature = "starsolve")]
             extract_error: None,
             #[cfg(feature = "starsolve")]
@@ -1130,7 +1129,6 @@ impl ViewerApp {
             max_elongation: self.centroid_config.max_elongation,
             reject_hot_pixels: self.centroid_config.reject_hot_pixels,
             camera_model_path: self.camera_model_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-            tracking_mode: self.tracking_mode,
             solve_enabled: self.solve_enabled,
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
@@ -1180,7 +1178,6 @@ impl ViewerApp {
                 // A hand-edited or older file may hold values the sliders
                 // can no longer produce.
                 sanitize_centroid_config(&mut self.centroid_config);
-                self.tracking_mode = cfg.tracking_mode;
                 self.solve_enabled = cfg.solve_enabled;
 
                 if !cfg.solver_db_path.is_empty() && std::path::Path::new(&cfg.solver_db_path).exists() {
@@ -2427,6 +2424,9 @@ impl ViewerApp {
                 self.psf_sigma_estimate = out.psf_sigma_estimate;
                 self.centroid_count = out.centroids.len();
                 self.last_centroids = out.centroids;
+                // Index-aligned with the centroids, so it is replaced with
+                // them even when this frame brought no solution.
+                self.last_field_match = out.field_match;
                 #[cfg(feature = "focus")]
                 if let Some(sample) = out.focus {
                     self.focus_history.push(&sample, out.focuser.map(|(p, _)| p));
@@ -2543,37 +2543,26 @@ impl ViewerApp {
             #[cfg(feature = "starsolve")]
             if self.solve_enabled && self.show_centroids {
                 const MAX_CENTROID_OVERLAYS: usize = 4000;
-                self.overlay_items = self
-                    .last_centroids
-                    .iter()
-                    .take(MAX_CENTROID_OVERLAYS)
-                    .map(overlays::centroid_to_overlay)
-                    .collect();
+                // With "Matched" on and a solved frame, each centroid is drawn
+                // by what the catalog says about it; otherwise all alike.
+                let states = self
+                    .last_field_match
+                    .as_ref()
+                    .filter(|_| self.show_matched_stars)
+                    .map(|f| f.states.as_slice());
+                let mut items: Vec<overlays::OverlayItem> = Vec::new();
+                let mut marks: Vec<overlays::OverlayItem> = Vec::new();
+                for (i, c) in self.last_centroids.iter().take(MAX_CENTROID_OVERLAYS).enumerate() {
+                    let state = states.and_then(|s| s.get(i)).copied();
+                    let (item, mark) = overlays::centroid_overlay(c, state);
+                    items.push(item);
+                    marks.extend(mark);
+                }
+                // Marks go after every ellipse so they are never painted over.
+                items.append(&mut marks);
+                self.overlay_items = items;
             } else {
                 self.overlay_items.clear();
-            }
-
-            // Append matched star markers from last solve (every frame)
-            #[cfg(feature = "starsolve")]
-            if self.show_matched_stars {
-                if let Some(Ok(ref sol)) = self.last_solve {
-                    // Use matched centroid indices to mark which centroids were matched
-                    let n_centroids = self.overlay_items.len();
-                    for &cent_idx in &sol.matched_centroid_indices {
-                        if cent_idx < n_centroids {
-                            if let overlays::OverlayItem::Centroid { x, y, semi_major, .. } = &self.overlay_items[cent_idx] {
-                                // Gap sized to clear the centroid ellipse so the
-                                // star core stays unobscured.
-                                self.overlay_items.push(overlays::OverlayItem::Marker {
-                                    x: *x,
-                                    y: *y,
-                                    kind: overlays::MarkerKind::GappedCrosshair((semi_major * 1.5).max(3.0)),
-                                    label: None,
-                                });
-                            }
-                        }
-                    }
-                }
             }
 
             // Per-star HFR labels from the last focus measurement, so tilt and
@@ -4316,6 +4305,7 @@ impl ViewerApp {
                 // would otherwise keep being drawn over every new frame, and a
                 // stale lock would keep seeding FOV/attitude hints.
                 self.last_solve = None;
+                self.last_field_match = None;
                 self.extract_error = None;
                 self.last_centroids.clear();
                 self.centroid_count = 0;
@@ -4329,7 +4319,14 @@ impl ViewerApp {
             widgets::tip(ui, "Ellipses at extracted star centroids, cyan (faint) to yellow (bright)", |ui| {
                 widgets::styled_checkbox(ui, &mut self.show_centroids, "Centroids", &pal).changed();
             });
-            widgets::tip(ui, "Cross-hairs on centroids the plate solve matched to catalog stars", |ui| {
+            widgets::tip(
+                ui,
+                "Mark each centroid by what the catalog says about it:\n\
+                 +  used in the solve\n\
+                 ×  catalog star, not used in the solve\n\
+                 amber  bright, but no catalog star there\n\
+                 faded  faint, no catalog star found",
+                |ui| {
                 widgets::styled_checkbox(ui, &mut self.show_matched_stars, "Matched", &pal).changed();
             });
             widgets::tip(ui, "Labels for named bright stars in the solved field (needs Centroids and Matched)", |ui| {
@@ -4369,6 +4366,7 @@ impl ViewerApp {
                 if widgets::styled_button(ui, "Unload", &pal).clicked() {
                     self.solver_db = None;
                     self.last_solve = None;
+                    self.last_field_match = None;
                 }
             }
 
@@ -4599,15 +4597,6 @@ impl ViewerApp {
             widgets::tip(ui, "Reject detections much narrower than the PSF (hot pixels, cosmic rays). Turn off for severely undersampled stars", |ui| {
                 widgets::styled_checkbox(ui, &mut self.centroid_config.reject_hot_pixels, "Reject hot pixels", &pal).changed();
             });
-            ui.add_space(12.0);
-            widgets::tip(ui, "Always detect on the frame binned 2×2: every full-image pass is four times cheaper, at a small cost in depth for narrow stars. Positions are still measured on unbinned pixels", |ui| {
-                widgets::styled_checkbox(ui, &mut self.tracking_mode, "Tracking mode", &pal).changed();
-            });
-            ui.label(
-                egui::RichText::new("binned detection")
-                    .size(11.0)
-                    .color(pal.text_secondary),
-            );
         });
 
         if let Some(name) = reset_param.get() {
@@ -4662,6 +4651,23 @@ impl ViewerApp {
                         ui.label(egui::RichText::new("Stars").color(dim));
                         ui.label(egui::RichText::new(format!("{}", sol.num_matches)).font(mono.clone()));
                         ui.add_space(sp);
+                        if let Some(f) = &self.last_field_match {
+                            let ident = ui.label(egui::RichText::new("Identified").color(dim));
+                            let count = ui.label(
+                                egui::RichText::new(format!("{}/{}", f.identified, f.states.len()))
+                                    .font(mono.clone()),
+                            );
+                            let tip = format!(
+                                "Centroids with a catalog star within {:.1} px, out of all detected.\n\
+                                 The solve itself uses only the brightest {}; residual of all pairs {:.2} px.",
+                                f.radius_px,
+                                self.solver_db.as_ref().map_or(0, |db| db.props.verification_stars_per_fov),
+                                f.rms_px,
+                            );
+                            ident.on_hover_text(&tip);
+                            count.on_hover_text(&tip);
+                            ui.add_space(sp);
+                        }
                         ui.label(egui::RichText::new("RMSE").color(dim));
                         ui.label(egui::RichText::new(format!("{:.1}\"", sol.rmse_rad.to_degrees() * 3600.0)).font(mono.clone()));
                         ui.add_space(sp);
@@ -5929,6 +5935,7 @@ impl eframe::App for ViewerApp {
             dim: pal.overlay_dim,
             bright: pal.overlay_bright,
             matched: pal.overlay_matched,
+            unmatched: pal.status_warn,
             catalog: pal.overlay_catalog,
             label: pal.overlay_label,
         };
@@ -5995,6 +6002,27 @@ impl eframe::App for ViewerApp {
 #[cfg(feature = "starsolve")]
 const SOLVE_TIMEOUT_MS: u64 = 10;
 
+/// How far the previous solution may be off when it seeds the next solve, as a
+/// cone radius in radians.
+///
+/// tetra3 gathers every catalog star within the field plus this margin, so on
+/// a deep database a generous margin is the whole cost of a locked solve: on a
+/// 3.3° field with a magnitude-14 database, 2° took 8 ms where 0.5° took 2 ms
+/// and a blind solve 2.5 ms. What the hint has to cover is the drift between
+/// two frames, which is a small part of a field unless the mount is slewing;
+/// a tenth of the field does that at any focal length, and a hint that misses
+/// costs only the blind solve tetra3 falls back to.
+#[cfg(feature = "starsolve")]
+fn hint_uncertainty_rad(fov_rad: f32) -> f32 {
+    const FRACTION_OF_FOV: f32 = 0.1;
+    let (min, max) = (0.05_f32.to_radians(), 2.0_f32.to_radians());
+    if fov_rad.is_finite() {
+        (fov_rad * FRACTION_OF_FOV).clamp(min, max)
+    } else {
+        max
+    }
+}
+
 /// Set by the signal handler; the next UI pass turns it into a window close.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -6006,8 +6034,6 @@ struct SolveJob {
     width: u32,
     height: u32,
     centroid_config: tetra3::CentroidExtractionConfig,
-    /// Force detection on the 2×2-binned frame (tracking mode).
-    tracking: bool,
     /// `None` when no database is loaded — the worker still extracts, so the
     /// centroid overlay and star count keep working without a solver.
     solve: Option<SolveParams>,
@@ -6051,6 +6077,8 @@ struct SolveOutput {
     psf_sigma_estimate: Option<f32>,
     extract_ms: f32,
     solve: Option<tetra3::SolveResult>,
+    /// Every centroid identified against the catalog, when the frame solved.
+    field_match: Option<starmatch::FieldMatch>,
     #[cfg(feature = "focus")]
     focus: Option<focus::FocusSample>,
     #[cfg(feature = "focus")]
@@ -6090,12 +6118,10 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
         // Ends when the app drops the job sender.
         while let Ok(job) = job_rx.recv() {
             let t0 = Instant::now();
-            // Tracking mode forces detection on the 2×2-binned frame; otherwise
-            // tetra3 bins only when the PSF is wide enough to lose nothing.
-            let mut cfg = job.centroid_config.clone();
-            cfg.detection_binning = job.tracking.then_some(2);
+            // `detection_binning` stays at tetra3's automatic choice: detect on
+            // the 2×2-binned frame once the PSF is wide enough to lose nothing.
             let (centroids, extract_error, psf_sigma_estimate) =
-                match extractor.extract_from_raw(&job.mono, job.width, job.height, &cfg) {
+                match extractor.extract_from_raw(&job.mono, job.width, job.height, &job.centroid_config) {
                     Ok(r) => (r.centroids, None, r.psf_sigma_estimate),
                     Err(e) => (Vec::new(), Some(e.to_string()), None),
                 };
@@ -6137,10 +6163,21 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
                 }
                 if let Some(q) = p.attitude_hint {
                     cfg.attitude_hint = Some(q);
-                    cfg.hint_uncertainty_rad = 2.0_f32.to_radians();
+                    cfg.hint_uncertainty_rad = hint_uncertainty_rad(p.fov_rad);
                 }
-                p.db.solve_from_centroids(&centroids, &cfg)
+                let result = p.db.solve_from_centroids(&centroids, &cfg);
+                // The solver only compares its brightest few centroids with
+                // the catalog; identify the rest through the solution.
+                let field = result
+                    .as_ref()
+                    .ok()
+                    .map(|sol| starmatch::match_field(&centroids, sol, &p.db));
+                (result, field)
             });
+            let (solve, field_match) = match solve {
+                Some((result, field)) => (Some(result), field),
+                None => (None, None),
+            };
 
             let out = SolveOutput {
                 centroids,
@@ -6148,6 +6185,7 @@ fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
                 psf_sigma_estimate,
                 extract_ms,
                 solve,
+                field_match,
                 #[cfg(feature = "focus")]
                 focus,
                 #[cfg(feature = "focus")]
@@ -6484,7 +6522,6 @@ impl ViewerApp {
             width: w,
             height: h,
             centroid_config: self.centroid_config.clone(),
-            tracking: self.tracking_mode,
             solve,
             #[cfg(feature = "focus")]
             focus: Some(focus_cfg),
@@ -7064,6 +7101,18 @@ mod centroid_config_tests {
         assert_eq!(cfg.psf_sigma, def.psf_sigma);
         assert_eq!(cfg.bg_block_size, def.bg_block_size);
         assert_eq!((cfg.max_pixels, cfg.max_centroids, cfg.max_elongation), (2000, Some(40), Some(2.5)));
-        assert!(cfg.tracking_mode && cfg.reject_hot_pixels);
+        // `tracking_mode` is a retired key: ignored, not an error.
+        assert!(cfg.reject_hot_pixels);
+    }
+
+    /// The hint cone follows the field of view, within fixed bounds.
+    #[test]
+    fn hint_uncertainty_scales_with_fov() {
+        let deg = |fov: f32| super::hint_uncertainty_rad(fov.to_radians()).to_degrees();
+        assert!((deg(3.33) - 0.333).abs() < 1e-3);
+        assert!((deg(10.0) - 1.0).abs() < 1e-3);
+        assert!((deg(0.2) - 0.05).abs() < 1e-4, "floor");
+        assert!((deg(50.0) - 2.0).abs() < 1e-4, "ceiling");
+        assert!((deg(f32::NAN) - 2.0).abs() < 1e-4, "unusable FOV keeps the old value");
     }
 }

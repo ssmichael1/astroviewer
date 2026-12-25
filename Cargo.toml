@@ -65,6 +65,10 @@ name = "extract_bench"
 required-features = ["starsolve"]
 
 [[example]]
+name = "solve_bench"
+required-features = ["starsolve"]
+
+[[example]]
 name = "gev_spike"
 required-features = ["gev"]
 

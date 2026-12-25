@@ -18,6 +18,8 @@ pub enum OverlayItem {
         semi_minor: f32,
         /// Rotation angle of major axis (radians, from +X axis)
         angle: f32,
+        /// How the ellipse is drawn, from the catalog comparison.
+        tone: CentroidTone,
     },
     /// Catalog star projected onto image (from plate solve)
     CatalogStar {
@@ -35,6 +37,19 @@ pub enum OverlayItem {
     },
 }
 
+/// Emphasis of a centroid ellipse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub enum CentroidTone {
+    /// Brightness-colored, as when there is no solution to compare against.
+    #[default]
+    Normal,
+    /// Bright but absent from the catalog: drawn in the warning color.
+    Warn,
+    /// Faint and not found in the catalog: drawn thin and faded.
+    Faded,
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub enum MarkerKind {
@@ -42,6 +57,8 @@ pub enum MarkerKind {
     /// Crosshair whose arms stop short of the center, leaving the star's
     /// core pixels unobscured; the value is the inner gap radius in image pixels.
     GappedCrosshair(f32),
+    /// The same, turned 45° and fainter: a catalog star the solve did not use.
+    GappedSaltire(f32),
     Circle(f32), // radius in pixels
     Diamond(f32),
     Label, // text-only, no symbol
@@ -65,7 +82,40 @@ pub fn centroid_to_overlay(c: &tetra3::Centroid) -> OverlayItem {
         semi_major,
         semi_minor,
         angle,
+        tone: CentroidTone::Normal,
     }
+}
+
+/// A centroid's ellipse and, where the catalog comparison calls for one, the
+/// mark drawn over it. `state` is `None` when there is nothing to compare
+/// against (no solution, or the matched overlay is off).
+#[cfg(feature = "starsolve")]
+pub fn centroid_overlay(
+    c: &tetra3::Centroid,
+    state: Option<crate::starmatch::CentroidState>,
+) -> (OverlayItem, Option<OverlayItem>) {
+    use crate::starmatch::CentroidState as S;
+    let mut item = centroid_to_overlay(c);
+    let OverlayItem::Centroid { x, y, semi_major, tone, .. } = &mut item else {
+        return (item, None);
+    };
+    // Gap sized to clear the centroid ellipse so the star core stays unobscured.
+    let gap = (*semi_major * 1.5).max(3.0);
+    let kind = match state {
+        Some(S::Solved) => Some(MarkerKind::GappedCrosshair(gap)),
+        Some(S::Identified) => Some(MarkerKind::GappedSaltire(gap)),
+        Some(S::Unmatched) => {
+            *tone = CentroidTone::Warn;
+            None
+        }
+        Some(S::Faint) => {
+            *tone = CentroidTone::Faded;
+            None
+        }
+        None => None,
+    };
+    let mark = kind.map(|kind| OverlayItem::Marker { x: *x, y: *y, kind, label: None });
+    (item, mark)
 }
 
 /// Extract ellipse parameters from a 2x2 covariance matrix.
@@ -111,6 +161,8 @@ pub struct OverlayColors {
     /// … and for the brightest; intermediate masses interpolate.
     pub bright: Color32,
     pub matched: Color32,
+    /// A bright detection with no catalog star under it.
+    pub unmatched: Color32,
     pub catalog: Color32,
     pub label: Color32,
 }
@@ -121,6 +173,7 @@ impl Default for OverlayColors {
             dim: Color32::from_rgb(0, 200, 255),
             bright: Color32::from_rgb(255, 255, 0),
             matched: Color32::from_rgb(50, 255, 50),
+            unmatched: Color32::from_rgb(255, 150, 40),
             catalog: Color32::from_rgb(50, 205, 50),
             label: Color32::from_rgb(255, 255, 0),
         }
@@ -140,7 +193,7 @@ pub fn draw_overlays(
 ) {
     for item in items {
         match item {
-            OverlayItem::Centroid { x, y, mass, semi_major, semi_minor, angle } => {
+            OverlayItem::Centroid { x, y, mass, semi_major, semi_minor, angle, tone } => {
                 let center = to_screen(*x, *y);
 
                 // Color based on brightness: dim=cyan → bright=yellow
@@ -149,13 +202,17 @@ pub fn draw_overlays(
                 } else {
                     0.5
                 };
-                let color = lerp_color(colors.dim, colors.bright, t);
+                let (color, width) = match tone {
+                    CentroidTone::Normal => (lerp_color(colors.dim, colors.bright, t), 1.5),
+                    CentroidTone::Warn => (colors.unmatched, 1.5),
+                    CentroidTone::Faded => (colors.dim.gamma_multiply(0.45), 1.0),
+                };
 
                 // Scale ellipse axes from image pixels to screen pixels
                 let smaj = *semi_major * pixels_to_screen_scale;
                 let smin = *semi_minor * pixels_to_screen_scale;
 
-                draw_ellipse(painter, center, smaj.max(2.0), smin.max(2.0), *angle, color, stroke_scale);
+                draw_ellipse(painter, center, smaj.max(2.0), smin.max(2.0), *angle, color, width * stroke_scale);
             }
             OverlayItem::CatalogStar { x, y, name, mag } => {
                 let center = to_screen(*x, *y);
@@ -192,6 +249,24 @@ pub fn draw_overlays(
                             colors.matched.gamma_multiply(0.55),
                         );
                         for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                            painter.line_segment(
+                                [
+                                    Pos2::new(center.x + dx * r0, center.y + dy * r0),
+                                    Pos2::new(center.x + dx * r1, center.y + dy * r1),
+                                ],
+                                stroke,
+                            );
+                        }
+                    }
+                    MarkerKind::GappedSaltire(gap) => {
+                        let r0 = (gap * pixels_to_screen_scale).max(2.5 * stroke_scale);
+                        let r1 = r0 + 3.0 * stroke_scale;
+                        let stroke = Stroke::new(
+                            1.0 * stroke_scale,
+                            colors.matched.gamma_multiply(0.4),
+                        );
+                        let d = std::f32::consts::FRAC_1_SQRT_2;
+                        for (dx, dy) in [(-d, -d), (d, -d), (-d, d), (d, d)] {
                             painter.line_segment(
                                 [
                                     Pos2::new(center.x + dx * r0, center.y + dy * r0),
@@ -252,7 +327,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// Draw an axis-aligned ellipse rotated by `angle` radians.
-fn draw_ellipse(painter: &egui::Painter, center: Pos2, semi_major: f32, semi_minor: f32, angle: f32, color: Color32, stroke_scale: f32) {
+fn draw_ellipse(painter: &egui::Painter, center: Pos2, semi_major: f32, semi_minor: f32, angle: f32, color: Color32, width: f32) {
     let n_segments = 24;
     let cos_a = angle.cos();
     let sin_a = angle.sin();
@@ -269,6 +344,6 @@ fn draw_ellipse(painter: &egui::Painter, center: Pos2, semi_major: f32, semi_min
     }
 
     for w in points.windows(2) {
-        painter.line_segment([w[0], w[1]], Stroke::new(1.5 * stroke_scale, color));
+        painter.line_segment([w[0], w[1]], Stroke::new(width, color));
     }
 }

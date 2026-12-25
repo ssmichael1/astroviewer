@@ -36,7 +36,7 @@ env:
   # tetra3 plate solver — see [features] in Cargo.toml.
   FEATURES: "all"
   SDK_CACHE_VERSION: "v1"
-  TOUPCAM_SDK_CACHE_VERSION: "v1"
+  TOUPCAM_SDK_CACHE_VERSION: "v2" # SDK 62.33366
   CATALOG_CACHE_VERSION: "v1"
 
 jobs:

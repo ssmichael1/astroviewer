@@ -358,7 +358,11 @@ fn fits_startup_render() {
     let mut previous = 0;
     let mut paints = 0;
     let mut image_rect = None;
-    while start.elapsed().as_secs() < 20 && changes < n * 2 {
+    // Two passes alone can exceed 20 seconds. Allow for database loading
+    // and a slower first pass while keeping a deadline for stalled playback.
+    let fps = app.fits_fps.load(Ordering::Relaxed).max(1) as u64;
+    let timeout = std::time::Duration::from_secs(20 + (4 * n as u64).div_ceil(fps));
+    while start.elapsed() < timeout && changes < n * 2 {
         let output = render(
             &ctx,
             &mut app,

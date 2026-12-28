@@ -228,18 +228,39 @@ pub struct FrameAssembly {
 impl FrameAssembly {
     /// Begin reassembling `block_id`, expecting `expected` packets of up to
     /// `stride` image bytes each, abandoning the block at `deadline`.
+    #[allow(dead_code)] // standalone diagnostics
     pub fn new(block_id: u64, expected: usize, stride: usize, deadline: Instant) -> Self {
+        Self::with_buffer(block_id, expected, stride, deadline, Vec::new())
+    }
+
+    /// Reuse initialized storage. The bitmap starts empty and finish only
+    /// exposes bytes overwritten by packets belonging to this block.
+    pub fn with_buffer(block_id: u64, expected: usize, stride: usize, deadline: Instant, mut buffer: Vec<u8>) -> Self {
         let stride = stride.max(1);
         let expected = expected.max(1);
+        let size = expected * stride;
+        if buffer.capacity() < size {
+            buffer = vec![0; size];
+        } else {
+            buffer.resize(size, 0);
+        }
         Self {
             block_id,
             expected,
             stride,
             bitmap: PacketBitmap::new(expected),
-            buffer: vec![0u8; expected * stride],
+            buffer,
             lengths: vec![0usize; expected],
             deadline,
         }
+    }
+
+    pub fn into_buffer(self) -> Vec<u8> {
+        self.buffer
+    }
+
+    pub fn missing_count(&self) -> usize {
+        self.expected - self.bitmap.received
     }
 
     /// The block this assembly belongs to (kept for the diagnostic examples;

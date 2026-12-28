@@ -238,8 +238,13 @@ pub fn bind_gvsp_socket(
     socket.set_reuse_address(true)?;
     #[cfg(all(unix, not(target_os = "solaris")))]
     let _ = socket.set_reuse_port(true);
-    // Best-effort: a rejected buffer request leaves the default in place.
-    let _ = socket.set_recv_buffer_size(rcvbuf);
+    // Some stacks reject oversized requests instead of clamping them.
+    // Back off without shrinking the OS default on a failed request.
+    let default = socket.recv_buffer_size().unwrap_or(0);
+    let mut request = rcvbuf;
+    while request > default && socket.set_recv_buffer_size(request).is_err() {
+        request /= 2;
+    }
     let actual = socket.recv_buffer_size().unwrap_or(0);
     // Coalescing is requested before bind, the order msquic uses.
     #[cfg(windows)]

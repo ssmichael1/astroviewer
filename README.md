@@ -106,6 +106,41 @@ Environment variables for diagnosis:
 - `GEV_PIXEL_FORMAT=Mono8` (or any symbolic entry) selects the pixel format
   to try first.
 
+For high-rate cameras, start with `GEV_TRACE=1` in a release build. If
+`packets lost` and incomplete frames climb, check that the entire path
+supports the negotiated MTU. At 5 Gb/s, 9000-byte packets require roughly
+one sixth as many receives as 1500-byte packets. If loss persists, increase
+`GEV_SCPD` gradually (camera timestamp ticks between packets). This trades
+peak frame rate for a smoother stream. To avoid amplifying congestion,
+resends per frame are limited to 25% of its payload packet count or 64
+packets, whichever is larger, including retries.
+
+If `rx->ctrl` climbs while packet loss stays low, complete frames are
+arriving faster than the control and decode thread can process them.
+`ctrl->ui` and `decode skipped` indicate display backpressure. For a
+camera-free check of packet parsing and reassembly, run
+`cargo test --locked --features gev --bin viewer replay_ -- --include-ignored --nocapture`.
+The throughput comparison excludes the network, decoding, display and disk.
+
+To measure drops through the UDP socket, reassembly, two-frame handoff and
+Mono8 decoder, run the paced GVSP simulator on an otherwise idle machine.
+
+```sh
+cargo test --locked --features gev --bin viewer simulate_gige -- --ignored --nocapture
+```
+
+The default sends 1,500 frames of 2048 × 2048 pixels over IPv4 loopback.
+Set `GEV_SIM_MTU` (default 9000, try 1500), `GEV_SIM_MBPS` (5000) or
+`GEV_SIM_FRAMES` (1500) to vary the load. `GEV_SIM_DROP_EVERY=10` omits
+one payload packet every tenth frame to check loss accounting. The sender
+limits catch-up after scheduling pauses to `GEV_SIM_CATCHUP_US` (100 µs).
+The test fails on unexpected frame loss or a rate more than 1% below target.
+
+Read the measured offered rate before interpreting the loss counts. It
+includes estimated Ethernet framing and interframe gaps. Both endpoints
+share the same CPU resources. Loopback bypasses the NIC and switch, and
+this test excludes camera control, resends, recording and display.
+
 On Windows, allow the program through Windows Defender Firewall when
 prompted; the viewer also sends a small datagram to the camera's stream port
 so stateful firewalls treat the stream as reply traffic. The

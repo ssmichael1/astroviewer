@@ -654,9 +654,9 @@ pub(crate) fn start_camera_at(
     let packet_delay = dev.read_register(SCPD_REGISTER).unwrap_or(0);
     let _ = log_tx.try_send(LogEntry::info(format!(
         "GigE: stream to {}:{} (mtu={}, packet_size={} requested / {} effective, {} image bytes per packet, \
-         packet delay {} ticks, {} MiB socket buffer, receive coalescing {})",
+         packet delay {} ticks, {:.2} MiB socket buffer, receive coalescing {})",
         stream_params.host, local_port, stream_params.mtu, stream_params.packet_size,
-        effective_packet_size, packet_payload, packet_delay, recv_buffer >> 20, socket.coalescing_status()
+        effective_packet_size, packet_payload, packet_delay, recv_buffer as f64 / 1048576.0, socket.coalescing_status()
     )));
     if effective_packet_size != stream_params.packet_size {
         let _ = log_tx.try_send(LogEntry::warn(format!(
@@ -1215,12 +1215,16 @@ struct Block {
     geom: FrameGeometry,
     assembly: FrameAssembly,
     expected: usize,
+    stride: usize,
+    total: usize,
     /// Highest payload id seen: anything skipped below it is a gap.
     highest: u32,
     /// Outstanding gaps, ascending.
     gaps: Vec<Gap>,
     /// PACKETRESEND commands sent for this block.
     requests: u32,
+    /// Remaining packet budget, including retries and coalesced duplicates.
+    resend_budget: usize,
     /// The camera finished transmitting it (trailer, or the next leader):
     /// only retransmissions can still arrive.
     ended: bool,
@@ -1231,18 +1235,23 @@ struct Block {
 }
 
 impl Block {
-    fn new(id: u64, extended_ids: bool, geom: FrameGeometry, stride: usize, now: Instant) -> Self {
+    fn new(id: u64, extended_ids: bool, geom: FrameGeometry, stride: usize, now: Instant, buffer: Vec<u8>) -> Self {
         let total = frame_payload_bytes(geom.pixel_format, geom.width as usize * geom.height as usize);
         let expected = total.div_ceil(stride).max(1);
         Self {
             id,
             extended_ids,
             geom,
-            assembly: FrameAssembly::new(id, expected, stride, now + FRAME_DEADLINE),
+            assembly: FrameAssembly::with_buffer(id, expected, stride, now + FRAME_DEADLINE, buffer),
+            stride,
+            total,
             expected,
             highest: 0,
             gaps: Vec::new(),
             requests: 0,
+            // A single merged range can otherwise retransmit almost the
+            // entire frame, worsening congestion for the next frame.
+            resend_budget: (expected / 4).max(64),
             ended: false,
             deadline: now + FRAME_DEADLINE,
             abandoned: false,
@@ -1260,7 +1269,7 @@ impl Block {
 
     /// Packets not received.
     fn missing_count(&self) -> usize {
-        self.assembly.missing_ranges().iter().map(|r| (*r.end() - *r.start() + 1) as usize).sum()
+        self.assembly.missing_count()
     }
 
     /// Whether a PACKETRESEND can name this block's packets: always with
@@ -1278,21 +1287,25 @@ impl Block {
         if gvsp::status_is_error(status) {
             // No data. Gone for good: stop asking. Not yet available: the
             // gap's timer asks again.
-            if gvsp::status_is_permanent_loss(status) {
+            if gvsp::status_is_permanent_loss(status) && !self.assembly.has(packet_id as usize - 1) {
                 self.abandoned = true;
             }
             return;
         }
-        if !self.ended && packet_id > self.highest + 1 {
-            self.add_gap(self.highest + 1, packet_id - 1, now + policy.delay);
-        }
-        self.highest = self.highest.max(packet_id);
+        // A truncated packet must stay missing so that a valid resend can
+        // replace it. The final packet can include padding or chunk data.
         let idx = packet_id as usize - 1;
-        let fresh = !self.assembly.has(idx);
-        if let Some(requested) = self.fill(packet_id) {
-            if requested && fresh {
-                shared.packets_recovered.fetch_add(1, Ordering::Relaxed);
+        let needed = self.stride.min(self.total - idx * self.stride);
+        if data.len() < needed || data.len() > self.stride {
+            return;
+        }
+        if packet_id > self.highest && !self.ended {
+            if !self.abandoned && packet_id > self.highest + 1 {
+                self.add_gap(self.highest + 1, packet_id - 1, now + policy.delay);
             }
+            self.highest = packet_id;
+        } else if !self.abandoned && !self.assembly.has(idx) && self.fill(packet_id) == Some(true) {
+            shared.packets_recovered.fetch_add(1, Ordering::Relaxed);
         }
         self.assembly.ingest(idx, data);
     }
@@ -1325,6 +1338,9 @@ impl Block {
         if g.first < id {
             self.gaps.insert(i, Gap { last: id - 1, ..g });
         }
+        if self.gaps.len() > RESEND_MAX_GAPS {
+            self.abandoned = true;
+        }
         Some(g.attempts > 0)
     }
 
@@ -1353,24 +1369,35 @@ impl Block {
                 }
                 _ => self.gaps.push(Gap { first, last, attempts, due }),
             }
-        }
-        if self.gaps.len() > RESEND_MAX_GAPS {
-            self.abandoned = true;
+            if self.gaps.len() > RESEND_MAX_GAPS {
+                self.abandoned = true;
+                break;
+            }
         }
     }
 
     /// Send whatever is due. Returns `false` once the block should be given
     /// up: abandoned, past its deadline, a gap out of attempts, or the
     /// control socket gone.
-    fn service(&mut self, now: Instant, policy: &ResendPolicy, sender: &mut ResendSender, shared: &RxShared) -> bool {
+    fn service(
+        &mut self,
+        now: Instant,
+        policy: &ResendPolicy,
+        shared: &RxShared,
+        request: &mut RequestPackets,
+    ) -> bool {
         if self.abandoned || (self.ended && now >= self.deadline) {
             return false;
         }
         let (id, extended) = (self.id, self.extended_ids);
         for g in self.gaps.iter_mut().filter(|g| g.due <= now) {
-            if g.attempts >= policy.attempts || sender.request(id, g.first, g.last, extended).is_err() {
+            let count = (g.last - g.first + 1) as usize;
+            if g.attempts >= policy.attempts || count > self.resend_budget
+                || request(id, g.first, g.last, extended).is_err()
+            {
                 return false;
             }
+            self.resend_budget -= count;
             g.attempts += 1;
             g.due = now + policy.retry;
             self.requests += 1;
@@ -1380,17 +1407,17 @@ impl Block {
     }
 }
 
-/// Count a block given up on: a resend failure if it was ever asked for,
-/// else a plain drop; either way its missing packets are lost.
-fn abandon_block(shared: &RxShared, block: Block) {
-    let counter = if block.requests > 0 { &shared.resend_failed } else { &shared.dropped };
-    counter.fetch_add(1, Ordering::Relaxed);
-    shared.packets_lost.fetch_add(block.missing_count() as u64, Ordering::Relaxed);
-}
+// The production sender owns the camera control socket. Replays can capture
+// requests without a network interface.
+type RequestPackets = dyn FnMut(u64, u32, u32, bool) -> std::io::Result<()> + Send;
 
 /// Receive-side state, owned by the receive thread and persisting across poll
 /// windows and frames.
 struct RxState {
+    // Return raw storage as soon as decode finishes, independently of the
+    // display and recorder lifetimes. Neither thread waits for a buffer.
+    recycle: Sender<Vec<u8>>,
+    buffers: Receiver<Vec<u8>>,
     /// The block currently being transmitted.
     active: Option<Block>,
     /// Blocks whose transmission ended with gaps, held open for the
@@ -1408,7 +1435,7 @@ struct RxState {
     src_port: u16,
     /// Sends PACKETRESEND on the privileged control socket; `None` disables
     /// resend (tests).
-    resend: Option<ResendSender>,
+    resend: Option<Box<RequestPackets>>,
     policy: ResendPolicy,
     /// Next time the resend timers are looked at while packets are flowing.
     next_service: Instant,
@@ -1416,7 +1443,10 @@ struct RxState {
 
 impl RxState {
     fn new(stride: usize) -> Self {
+        let (recycle, buffers) = bounded(2);
         Self {
+            recycle,
+            buffers,
             active: None,
             pending: VecDeque::new(),
             stride: stride.max(1),
@@ -1428,21 +1458,61 @@ impl RxState {
         }
     }
 
-    fn with_resend(stride: usize, sender: ResendSender) -> Self {
-        Self { resend: Some(sender), ..Self::new(stride) }
+    fn with_resend(stride: usize, mut sender: ResendSender) -> Self {
+        Self {
+            resend: Some(Box::new(move |id, first, last, ext| sender.request(id, first, last, ext))),
+            ..Self::new(stride)
+        }
     }
 
     fn resend_on(&self) -> bool {
         self.resend.is_some() && self.shared.resend_enabled.load(Ordering::Relaxed)
     }
 
+    fn datagram(&mut self, pkt: &[u8], now: Instant, log_tx: &Sender<LogEntry>) -> Option<(Vec<u8>, FrameGeometry)> {
+        self.shared.packets.fetch_add(1, Ordering::Relaxed);
+        self.shared.bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+        let extended_ids = gvsp::has_extended_ids(pkt);
+        let packet = gvsp::parse_packet(pkt).ok()?;
+        match packet {
+            GvspPacket::Leader { block_id, width, height, pixel_format } => {
+                self.on_leader(block_id, FrameGeometry { width, height, pixel_format }, extended_ids, now)
+            }
+            GvspPacket::Payload { block_id, packet_id, status, data } => {
+                self.on_payload(block_id, packet_id, status, data, now, log_tx)
+            }
+            GvspPacket::Trailer { block_id } => self.on_trailer(block_id, now),
+        }
+    }
+
+    fn abandon_block(&self, block: Block) {
+        let counter = if block.requests > 0 { &self.shared.resend_failed } else { &self.shared.dropped };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.shared.packets_lost.fetch_add(block.missing_count() as u64, Ordering::Relaxed);
+        let _ = self.recycle.try_send(block.assembly.into_buffer());
+    }
+
     /// A leader: the previous block, if still open, has ended.
     fn on_leader(&mut self, block_id: u64, geom: FrameGeometry, extended_ids: bool, now: Instant) -> Option<(Vec<u8>, FrameGeometry)> {
+        // Reject impossible geometry before it can interrupt a valid frame
+        // or trigger an unbounded allocation from a corrupt leader.
+        let pixels = u64::from(geom.width) * u64::from(geom.height);
+        if pixels == 0 || pixels > 512 * 1024 * 1024 {
+            return None;
+        }
+        // Duplicate leaders (including a delayed one for a pending resend)
+        // must not split a good frame into two incomplete blocks.
+        if self.active.as_ref().is_some_and(|b| b.id == block_id)
+            || self.pending.iter().any(|b| b.id == block_id)
+        {
+            return None;
+        }
         let finished = match self.active.take() {
             Some(old) => self.boundary(old, now),
             None => None,
         };
-        self.active = Some(Block::new(block_id, extended_ids, geom, self.stride, now));
+        let buffer = self.buffers.try_recv().unwrap_or_default();
+        self.active = Some(Block::new(block_id, extended_ids, geom, self.stride, now, buffer));
         finished
     }
 
@@ -1462,17 +1532,20 @@ impl RxState {
                 // The wire is the authority on the stride: the first payload
                 // packet of a block is full-sized unless the whole frame fits
                 // in one packet, and any packet larger than the assumed
-                // stride proves the assumption wrong. Re-seat the block.
-                let total = frame_payload_bytes(b.geom.pixel_format, b.geom.width as usize * b.geom.height as usize);
+                // stride proves the assumption wrong. Never learn a stride
+                // from a status-only or implausibly short datagram.
                 let wire = data.len();
-                if wire != self.stride && wire < total && (packet_id == 1 || wire > self.stride) {
+                if packet_id > 0 && wire != self.stride && wire >= 256 && wire < b.total
+                    && ((packet_id == 1 && b.highest == 0) || wire > self.stride)
+                {
                     let _ = log_tx.try_send(LogEntry::warn(format!(
                         "GigE: GVSP payload stride corrected {} -> {} B/packet (camera's packet size \
                          differs from the negotiated value)",
                         self.stride, wire
                     )));
                     self.stride = wire;
-                    *b = Block::new(block_id, b.extended_ids, b.geom, wire, now);
+                    let old = self.active.take().unwrap();
+                    self.active = Some(Block::new(block_id, old.extended_ids, old.geom, wire, now, old.assembly.into_buffer()));
                 }
             }
             let b = self.active.as_mut().unwrap();
@@ -1493,7 +1566,7 @@ impl RxState {
         }
         if abandoned {
             let b = self.pending.remove(i).unwrap();
-            abandon_block(&self.shared, b);
+            self.abandon_block(b);
         }
         None
     }
@@ -1517,20 +1590,20 @@ impl RxState {
             }
             return block.finish();
         }
-        if !self.resend_on() || !block.resendable() {
-            abandon_block(&self.shared, block);
+        if block.abandoned || !self.resend_on() || !block.resendable() {
+            self.abandon_block(block);
             return None;
         }
         block.end(now);
-        let sender = self.resend.as_mut().expect("resend_on");
-        if block.abandoned || !block.service(now, &self.policy, sender, &self.shared) {
-            abandon_block(&self.shared, block);
+        let sender = self.resend.as_deref_mut().expect("resend_on");
+        if !block.service(now, &self.policy, &self.shared, sender) {
+            self.abandon_block(block);
             return None;
         }
         self.pending.push_back(block);
         if self.pending.len() > RESEND_PENDING_MAX {
             let oldest = self.pending.pop_front().unwrap();
-            abandon_block(&self.shared, oldest);
+            self.abandon_block(oldest);
         }
         None
     }
@@ -1543,21 +1616,25 @@ impl RxState {
         }
         self.next_service = now + RESEND_SERVICE_INTERVAL;
         if !self.resend_on() {
+            while let Some(b) = self.pending.pop_front() {
+                self.abandon_block(b);
+            }
             return;
         }
-        let sender = self.resend.as_mut().expect("resend_on");
         if let Some(b) = self.active.as_mut() {
-            if !b.abandoned && !b.service(now, &self.policy, sender, &self.shared) {
+            let sender = self.resend.as_deref_mut().expect("resend_on");
+            if !b.abandoned && !b.service(now, &self.policy, &self.shared, sender) {
                 b.abandoned = true;
             }
         }
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending[i].service(now, &self.policy, sender, &self.shared) {
+            let sender = self.resend.as_deref_mut().expect("resend_on");
+            if self.pending[i].service(now, &self.policy, &self.shared, sender) {
                 i += 1;
             } else {
                 let b = self.pending.remove(i).unwrap();
-                abandon_block(&self.shared, b);
+                self.abandon_block(b);
             }
         }
     }
@@ -1586,7 +1663,8 @@ fn rx_thread(
             rx.shared.completed.fetch_add(1, Ordering::Relaxed);
             // A full handoff channel means the control thread is still busy with
             // the previous frame; this complete frame is dropped, not queued.
-            if raw_tx.try_send(frame).is_err() {
+            if let Err(err) = raw_tx.try_send(frame) {
+                let _ = rx.recycle.try_send(err.into_inner().0);
                 rx.shared.raw_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1655,6 +1733,7 @@ fn capture_loop(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let (raw_tx, raw_rx) = bounded::<(Vec<u8>, FrameGeometry)>(2);
+    let recycle = rx.recycle.clone();
     let rx_join = {
         let stop = Arc::clone(&stop);
         let log_tx = log_tx.clone();
@@ -1924,6 +2003,7 @@ fn capture_loop(
         // passes of decode + stats never reach the screen. Skip it unless we're
         // recording, in which case we keep every frame for the recorder.
         if frame_tx.is_full() && !recording.load(Ordering::Relaxed) {
+            let _ = recycle.try_send(payload);
             drop_stats.decode_skipped.fetch_add(1, Ordering::Relaxed);
             trace_tick(trace, &mut tr, &shared, &drop_stats, frames, &log_tx);
             continue;
@@ -1937,12 +2017,15 @@ fn capture_loop(
             .take()
             .or_else(|| pool_rx.try_recv().ok())
             .unwrap_or_default();
-        match decode_payload(&payload, &g, &mut buf) {
+        let payload_len = payload.len();
+        let decoded = decode_payload(&payload, &g, &mut buf);
+        let _ = recycle.try_send(payload);
+        match decoded {
             Some((w, h, bit_depth)) => {
                 if frames == 0 {
                     let _ = log_tx.try_send(LogEntry::info(format!(
                         "{cam_name}: streaming {w}x{h} pf={:#010x} ({} B/frame)",
-                        g.pixel_format, payload.len()
+                        g.pixel_format, payload_len
                     )));
                 }
                 frames += 1;
@@ -1970,11 +2053,11 @@ fn capture_loop(
                 short_frames += 1;
                 if short_frames == 1 {
                     let needed = frame_payload_bytes(g.pixel_format, npix);
-                    let msg = if payload.len() < needed {
+                    let msg = if payload_len < needed {
                         format!(
                             "{cam_name}: frame {}x{} pf={:#010x} reassembled to {} B, need {} B \
                              — packet-size mismatch; dropping frames",
-                            g.width, g.height, g.pixel_format, payload.len(), needed
+                            g.width, g.height, g.pixel_format, payload_len, needed
                         )
                     } else {
                         format!(
@@ -2125,23 +2208,8 @@ fn receive_until_frame(
                 _ => return None,
             },
         };
-        rx.shared.packets.fetch_add(1, Ordering::Relaxed);
-        rx.shared.bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
-        let extended_ids = gvsp::has_extended_ids(pkt);
-        let packet = match gvsp::parse_packet(pkt) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
         let now = Instant::now();
-        let out = match packet {
-            GvspPacket::Leader { block_id, width, height, pixel_format } => {
-                rx.on_leader(block_id, FrameGeometry { width, height, pixel_format }, extended_ids, now)
-            }
-            GvspPacket::Payload { block_id, packet_id, status, data } => {
-                rx.on_payload(block_id, packet_id, status, data, now, log_tx)
-            }
-            GvspPacket::Trailer { block_id } => rx.on_trailer(block_id, now),
-        };
+        let out = rx.datagram(pkt, now, log_tx);
         rx.service(now);
         if out.is_some() {
             return out;
@@ -2337,6 +2405,7 @@ fn apply_set(g: &mut GenApi, dev: &mut Device, cmd: GevCmd, log_tx: &Sender<LogE
 #[cfg(test)]
 mod tests {
     //! Drive the real receive path over loopback with synthetic GVSP packets.
+    mod simulator;
     use super::*;
 
     const MONO8: u32 = 0x0108_0001;
@@ -2366,6 +2435,123 @@ mod tests {
         v.extend_from_slice(&1u16.to_be_bytes());
         v.extend_from_slice(&h.to_be_bytes());
         v
+    }
+
+    #[test]
+    fn replay_short_packets_stay_missing_until_repaired() {
+        let mut rx = RxState::new(1464);
+        let (log, _logs) = bounded(4);
+        let now = Instant::now();
+        let image = test_image();
+        let start = leader(7, 100, 120);
+        rx.datagram(&start, now, &log);
+        rx.datagram(&header(3, 7, 1), now, &log);
+        for (i, chunk) in image.chunks(1464).enumerate() {
+            let mut pkt = header(3, 7, i as u32 + 1);
+            pkt.extend_from_slice(chunk);
+            if i == 1 || i == 8 {
+                pkt.pop();
+            }
+            rx.datagram(&pkt, now, &log);
+            if i == 3 {
+                rx.datagram(&start, now, &log);
+                rx.datagram(&leader(8, u32::MAX, u32::MAX), now, &log);
+            }
+        }
+        let (requests, received) = bounded(2);
+        rx.resend = Some(Box::new(move |id, first, last, ext| {
+            requests.try_send((id, first, last, ext)).unwrap();
+            Ok(())
+        }));
+        assert!(rx.datagram(&trailer(7, 10, 120), now, &log).is_none());
+        rx.service(now + RESEND_DELAY);
+        // The missing tail is due immediately, the earlier gap after the settling delay.
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [(7, 9, 9, false), (7, 2, 2, false)]);
+        for id in [9, 2] {
+            let mut pkt = header(3, 7, id);
+            pkt[0] = 1; // PACKET_RESEND
+            pkt.extend_from_slice(image.chunks(1464).nth(id as usize - 1).unwrap());
+            let result = rx.datagram(&pkt, now, &log);
+            if id == 2 {
+                assert_eq!(result.unwrap().0, image);
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        assert_eq!(rx.shared.packets_recovered.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn replay_heavy_loss_is_bounded_and_next_frame_reuses_storage() {
+        let mut rx = RxState::new(1464);
+        let (log, _logs) = bounded(4);
+        let now = Instant::now();
+        rx.datagram(&leader(1, 1464, 1000), now, &log);
+        for id in (1..=1000).step_by(8) {
+            rx.on_payload(1, id, 0, &[42; 1464], now, &log);
+        }
+        let block = rx.active.as_mut().unwrap();
+        assert_eq!(block.gaps.len(), 1); // merged across the surviving packets
+        rx.resend = Some(Box::new(|_, _, _, _| panic!("must not request nearly the whole frame")));
+        rx.datagram(&trailer(1, 1001, 1000), now + RESEND_DELAY, &log);
+        assert_eq!(rx.shared.packets_lost.load(Ordering::Relaxed), 875);
+        assert_eq!(rx.buffers.len(), 1);
+        rx.datagram(&leader(2, 100, 120), now, &log);
+        assert!(rx.buffers.is_empty());
+        let image = test_image();
+        for (i, chunk) in image.chunks(1464).enumerate().rev() {
+            rx.on_payload(2, i as u32 + 1, 0, chunk, now, &log);
+        }
+        assert_eq!(rx.datagram(&trailer(2, 10, 120), now, &log).unwrap().0, image);
+    }
+
+    #[test]
+    fn replay_fragmented_loss_stops_tracking_new_gaps() {
+        let mut rx = RxState::new(1464);
+        let (log, _logs) = bounded(4);
+        let now = Instant::now();
+        rx.datagram(&leader(1, 1464, 1000), now, &log);
+        for id in (1..=1000).filter(|id| id % 8 != 0) {
+            rx.on_payload(1, id, 0, &[42; 1464], now, &log);
+        }
+        let block = rx.active.as_ref().unwrap();
+        assert!(block.abandoned && block.gaps.len() <= RESEND_MAX_GAPS + 1);
+        assert_eq!(block.missing_count(), 125);
+    }
+
+    /// CPU-only throughput comparison. Excludes UDP, decode, display and disk.
+    #[test]
+    #[ignore = "manual throughput measurement"]
+    fn replay_throughput() {
+        let (log, _logs) = bounded(4);
+        let size = 4096 * 2048;
+        for stride in [1464, 8964] {
+            let packets: Vec<_> = vec![57u8; size].chunks(stride).enumerate().map(|(i, chunk)| {
+                let mut pkt = header(3, 1, i as u32 + 1);
+                pkt.extend_from_slice(chunk);
+                pkt
+            }).collect();
+            let start = leader(1, 4096, 2048);
+            let end = trailer(1, packets.len() as u32 + 1, 2048);
+            for reuse in [false, true] {
+                let mut rx = RxState::new(stride);
+                let timer = Instant::now();
+                for _ in 0..128 {
+                    rx.datagram(&start, Instant::now(), &log);
+                    for pkt in &packets {
+                        let now = Instant::now();
+                        rx.datagram(pkt, now, &log);
+                        rx.service(now);
+                    }
+                    let (bytes, _) = rx.datagram(&end, Instant::now(), &log).unwrap();
+                    assert_eq!(std::hint::black_box(&bytes).len(), size);
+                    if reuse {
+                        rx.recycle.try_send(bytes).unwrap();
+                    }
+                }
+                eprintln!("stride={stride}, reuse={reuse}: {:.2} GiB/s", 1.0 / timer.elapsed().as_secs_f64());
+            }
+        }
     }
 
     /// Send one Mono8 frame split at `wire_stride` bytes per packet, and

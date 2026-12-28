@@ -5,6 +5,17 @@ frames from USB and network cameras (or FITS files) with false-color mapping,
 interactive scaling, histograms, zoom, star-centroid overlays, live plate
 solving, and FITS recording.
 
+## In-app help
+
+Open **Help** in the menu bar. All four pages work offline.
+
+- **Quick Guide** covers opening a source, playback, display, zoom and recording.
+- **Overlay Reference** explains the marker shapes, matching and measurements.
+- **Keyboard Shortcuts** lists the keys for your platform.
+- **About AstroViewer** shows the version, platform, enabled features and core dependencies.
+
+Press **Esc** or use the window close button to return to the image.
+
 ## Camera backends
 
 Backends are selected at build time with Cargo features:
@@ -15,7 +26,7 @@ Backends are selected at build time with Cargo features:
 | `toupcam` | ToupTek USB/GigE cameras (and rebrands: Altair, Omegon, RisingCam, …) | discovery |
 | `gev` | Any GigE Vision camera (pure-Rust transport + GenICam) | discovery or IP address |
 | `indi` | INDI / INDIGO server | host\[:port\] address |
-| `starsolve` | Centroid extraction + lost-in-space plate solving (tetra3) | — |
+| `starsolve` | Centroid extraction + lost-in-space plate solving ([tetra3 0.16](https://crates.io/crates/tetra3/0.16.0)) | — |
 | `focus` | Focus assist: HFR readout and trend (implies `starsolve`) | — |
 | `eaf` | ZWO EAF electronic focuser; with `focus`, V-curve autofocus | discovery |
 | `all` | Everything above | — |
@@ -69,6 +80,10 @@ descriptor strings are what it remembers between runs. `viewer --help` prints
 the full list.
 
 ## Choosing a source: the Connect dialog
+
+On the welcome screen, choose **Open FITS…**, drop a FITS file onto the
+viewer, or choose **Connect Camera…**. If a remembered source fails to
+reconnect, use **Reopen** to try it again.
 
 **Source ▸ Connect…** (or the **Connect…** button in the side panel) opens a
 connection manager listing every backend compiled into the binary:
@@ -149,16 +164,23 @@ is a headless version of the same pipeline with per-packet counters.
 
 ## Display controls
 
+Click a sidebar heading to collapse or expand its controls. The status bar
+shows frame dimensions, bit depth, display FPS, and cursor measurements.
+Scale changes apply immediately during pause. Still images reuse binned
+samples for range edits and intensity indices for palette changes. These
+display caches leave the original pixels available to analysis and recording.
+
 - **Colormaps:** Grayscale, Hot, Viridis, Inferno, Plasma, Magma, Cubehelix,
-  Turbo.
+  Turbo. The Display dropdown previews each gradient.
 - **Scale modes:** Full Range (bit-depth), Auto (per-frame min/max), ZScale,
   Manual.
 - **Transfer functions:** Linear (with gamma) or Asinh (alpha up to 1000) for
   pulling faint detail out of high-dynamic-range frames.
 - **Histogram:** live, with draggable min/max scale lines, optional log-y, and
-  per-channel R/G/B curves for color sensors streaming RAW.
+  per-channel R/G/B curves for color sensors streaming RAW. The handles match
+  the Min and Max markers in Display. Night mode uses two shades of red.
 - **Background subtraction:** percentile-based temporal background for
-  multi-frame FITS.
+  multi-frame FITS. Switching sources clears the background and turns subtraction off.
 - **Zoom and pan:** scroll or pinch over the image to zoom at the cursor,
   drag to pan, double-click to fit. The toolbar shows the scale (100% is one
   image pixel per screen pixel) with `−` / `+` / Fit / 1:1 buttons.
@@ -167,7 +189,9 @@ is a headless version of the same pipeline with per-packet counters.
 - **Cursor readout:** pixel coordinates and value in the status bar, plus
   RA/Dec once a plate solve is locked.
 - **FITS playback:** frame scrubber, single-step and pause in the Camera
-  section; Stop pauses the file in place and Play resumes it.
+  section. Stop pauses the file in place and Play resumes it. Looped files
+  reuse frame statistics and successful analyses in bounded caches. Changing
+  detection settings triggers fresh analysis.
 - **Manual scale:** sliders plus exact numeric entry for the min and max.
 - **Overlays:** colorbar, pixel axes, hover pixel readout.
 
@@ -177,23 +201,83 @@ side panel once a camera is connected.
 
 ## Plate solving (`starsolve`)
 
-With the `starsolve` feature, the viewer extracts star centroids from live
-frames and solves them against a star database (built once from the bundled
-catalog on first run — the app offers to generate it). Overlays show detected
-centroids, matched stars, and named bright stars. Solver parameters (pixel
-sigma, min/max blob size, FOV estimate) are adjustable in the Plate Solve tab
-and persist across runs.
+Enable **Solve** from the Plate Solve tab or the Overlays sidebar. With
+`starsolve`, detection works on cameras and FITS files without a database.
+A database enables catalog matching and sky coordinates. The app offers to
+build one from the bundled catalog on first run. Adjust detection parameters
+and the field of view in the Plate Solve tab.
 
-For very busy frames, only the brightest few thousand centroids are drawn;
-extraction and solving always use the full set.
+**Plate Solve → Advanced** has two independent options, both off by default.
+**PSF fitting** refines clean star positions using the current PSF σ.
+**Camera gain** uses your calibrated electrons per digital count (e⁻/ADU)
+to account for photon shot noise in position uncertainties and fit weights.
+It leaves the camera hardware unchanged. **Reset** turns both options off.
+
+### Star overlays
+
+The **Plate Solve** tab shows an **Overlay key** for the enabled layers.
+Hover over a symbol for details or over the sidebar preset for the same key. Inspection markers
+have a dark outline at every zoom level. Crosses, ticks and diamonds are
+compact at low zoom and expand as you zoom in. Hovering over a marker or
+pinning it restores its full size. At Fit, automatic density leaves extra space
+around faint ticks. Choose **All** in Advanced to disable thinning.
+During FITS playback, the viewer keeps the current image and its markers
+together until the next frame’s analysis is ready. The first pass can run
+more slowly than later loops, which reuse cached results.
+
+Use **Overlays** in the sidebar to show markers, toggle **Star names** or
+choose a preset. Expand **Advanced** for filters, opacity, size, density and
+measurement layers. Hold **H** to hide overlays. Hover over a star for a
+compact readout near the pointer. It moves away from image edges and hides
+while panning or zooming.
+
+Click a star to pin its detailed measurements in a corner. Press **Esc** to
+release the pin. Click the highlighted catalog ID to copy its decimal digits,
+or hover over it for hexadecimal. Hipparcos gap-fill stars in the merged Gaia
+catalog appear with their positive HIP numbers.
+
+Star names require a successful plate solve. The viewer projects its list of
+150 named bright stars at every zoom level, including Fit and the zoom window.
+At higher zoom, names move clear of bright
+cores. Switching presets or filtering detections preserves your name setting.
+The sidebar explains when a database or solution is missing or when no
+listed stars fall in the field.
+
+| Preset | Display |
+| --- | --- |
+| Minimal | Sparse open circles at detected centroids |
+| Inspection (default) | Classified markers |
+| Focus | Measured 3σ shape ellipses at higher zoom, plus HFR colors and labels with `focus` |
+| Astrometry | Catalog positions and magnified residual vectors |
+
+An upright cross marks a solve reference. A diagonal cross marks an additional
+catalog association. An orange diamond in Inspection marks a bright detection
+without an assigned catalog match. A blend, a hot pixel or a moving object
+can produce this marker. The shape alone cannot identify the cause. Two side
+ticks mark a faint unmatched detection. Without a solution, detections use
+open circles. Night mode retains the shapes in shades of red.
+
+Dashed rings show the predicted positions of associated stars. Arrows point
+from measured centroids toward predictions. Only the arrows are scaled (1×,
+5×, 10× or 25×). The inspector always reports the actual distance in pixels.
+The pixel coordinate uses zero-based pixel centers. FWHM is a Gaussian
+estimate from the geometric mean of the two measured shape widths. Catalog
+magnitude depends on the loaded catalog.
+
+The half-flux radius (HFR) heatmap compares measured stars with their sample median. Colors
+run from blue at 30% below the median through green to orange at 30% above
+it. Night mode uses brightness. Hover or pin for individual values and zoom
+in for additional labels. The viewer skips overlapping labels and draws up
+to 4,000 markers per view. Display filters do not limit solver input.
 
 ## Focus assist (`focus`)
 
 The Focus tab shows the median half flux radius (HFR) of the brightest 30
 unsaturated, round stars in each frame, in large digits, with the best value
-since the last reset and a trend plot of recent frames. HFR is measured from
-the raw pixels around each centroid after local background subtraction, so it
-does not shift with the detection threshold; smaller is better. Once a plate
+since the last reset and a trend plot of recent frames. AstroViewer calculates HFR as the mean
+distance from the centroid in pixels, weighted by each pixel’s brightness
+above the local background. This can differ from the radius enclosing exactly
+half the light. Smaller values generally indicate sharper focus. Once a plate
 solve has locked, the readout also gives HFR in arcseconds.
 
 A whole-frame **sharpness** figure (gradient energy over variance, larger is
@@ -207,15 +291,29 @@ carry the focuser position and the best value shows where it was reached.
 Focus measurement rides on the plate-solve worker, so it needs **Solve**
 enabled in the Plate Solve tab; a star database is not required.
 
+Autofocus requires a connected focuser, **Solve** enabled, and recent live
+camera frames. FITS playback supports focus measurements only. Pausing,
+changing sources, disabling **Solve**, or losing the stream aborts a sweep
+and requests a return to the starting position. The stream timeout is the
+greater of 10 seconds and three exposure durations plus 5 seconds.
+
 ## Recording
 
 **File ▸ Start Recording** (or the ● button in the toolbar) streams incoming
-frames to `~/Documents/AstroViewer/astroviewer-YYYYMMDD-HHMMSS.fits`. RAW
-color frames record the `BAYERPAT` keyword so calibration software can
+frames to `~/Documents/AstroViewer/astroviewer-YYYYMMDD-HHMMSS.fits`.
+If a name is already taken, the viewer adds `-1`, `-2`, and so on.
+
+The recorder receives decoded frames before the display skips frames. If the
+writer queue fills, the capture thread waits for space. Slow storage can still
+lead to losses at the camera or network receiver. The red toolbar button shows
+elapsed recording time. The status bar counts frames written to the buffered
+file. Hover over the count for the file path. Stop waits for the final disk flush.
+
+RAW color frames record the `BAYERPAT` keyword so calibration software can
 demosaic them later. With `starsolve` built in and a solve locked, each frame
 also carries a standard TAN WCS (`CTYPE`, `CRPIX`, `CRVAL`, `CD` matrix,
 `RADESYS`) derived from the latest solve, so the file opens on the sky in
-astropy, DS9, PixInsight and the like. Frames recorded before the first lock,
+astropy, DS9, PixInsight and the like. Frames recorded before the first lock on the current source,
 or after a size change the solve has not caught up with, are written without it.
 
 ## Odds and ends

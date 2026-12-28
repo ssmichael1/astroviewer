@@ -24,10 +24,19 @@ pub enum CentroidState {
     Faint,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Projection {
+    pub id: i64,
+    pub x: f32,
+    pub y: f32,
+    pub mag: f32,
+}
+
 /// Per-centroid states for one solved frame, index-aligned with the centroids
 /// the solve ran on.
 #[derive(Clone, Debug, Default)]
 pub struct FieldMatch {
+    pub projections: Vec<Option<Projection>>,
     pub states: Vec<CentroidState>,
     /// Centroids with a catalog star under them, solver matches included.
     pub identified: usize,
@@ -45,12 +54,12 @@ const CATALOG_PER_CENTROID: usize = 3;
 
 /// Pair each centroid with the nearest unused catalog position within
 /// `radius`, closest pairs first, so that no star serves two centroids.
-/// Returns, per centroid, the squared distance to its star.
+/// Returns the catalog index and squared distance for each pair.
 pub fn pair_nearest(
     centroids: &[(f32, f32)],
     catalog: &[(f32, f32)],
     radius: f32,
-) -> Vec<Option<f32>> {
+) -> Vec<Option<(usize, f32)>> {
     let mut out = vec![None; centroids.len()];
     if centroids.is_empty() || catalog.is_empty() || radius.is_nan() || radius <= 0.0 {
         return out;
@@ -60,7 +69,8 @@ pub fn pair_nearest(
     // candidates are then in its cell and the eight around it.
     let cell = radius.max(1.0);
     let key = |x: f32, y: f32| ((x / cell).floor() as i32, (y / cell).floor() as i32);
-    let mut grid: std::collections::HashMap<(i32, i32), Vec<u32>> = std::collections::HashMap::new();
+    let mut grid: std::collections::HashMap<(i32, i32), Vec<u32>> =
+        std::collections::HashMap::new();
     for (i, &(x, y)) in catalog.iter().enumerate() {
         if x.is_finite() && y.is_finite() {
             grid.entry(key(x, y)).or_default().push(i as u32);
@@ -76,7 +86,9 @@ pub fn pair_nearest(
         let (kx, ky) = key(x, y);
         for dx in -1..=1 {
             for dy in -1..=1 {
-                let Some(bucket) = grid.get(&(kx + dx, ky + dy)) else { continue };
+                let Some(bucket) = grid.get(&(kx + dx, ky + dy)) else {
+                    continue;
+                };
                 for &si in bucket {
                     let (sx, sy) = catalog[si as usize];
                     let d2 = (sx - x) * (sx - x) + (sy - y) * (sy - y);
@@ -93,7 +105,7 @@ pub fn pair_nearest(
     for (d2, ci, si) in pairs {
         let (ci, si) = (ci as usize, si as usize);
         if out[ci].is_none() && !star_used[si] {
-            out[ci] = Some(d2);
+            out[ci] = Some((si, d2));
             star_used[si] = true;
         }
     }
@@ -156,38 +168,88 @@ pub fn match_field(
     db: &tetra3::SolverDatabase,
 ) -> FieldMatch {
     let cam = &sol.camera_model;
-    let (w, h) = (cam.image_width.max(1) as f64, cam.image_height.max(1) as f64);
+    let (w, h) = (
+        cam.image_width.max(1) as f64,
+        cam.image_height.max(1) as f64,
+    );
     let px_scale = sol.fov_rad as f64 / w;
     let radius_px = pairing_radius_px((sol.max_err_rad as f64 / px_scale) as f32);
 
     // Catalog stars over the frame's circumscribed cone, brightest first
     // (catalog storage is brightness-sorted, so index order is brightness).
     let cone = (0.5 * px_scale * w.hypot(h) * 1.05) as f32;
-    let mut inds = db
-        .star_catalog
-        .query_indices(sol.crval_rad[0] as f32, sol.crval_rad[1] as f32, cone);
+    let mut inds =
+        db.star_catalog
+            .query_indices(sol.crval_rad[0] as f32, sol.crval_rad[1] as f32, cone);
     inds.sort_unstable();
 
     let stars = db.star_catalog.stars();
     let (hw, hh) = (w / 2.0 + radius_px as f64, h / 2.0 + radius_px as f64);
     let budget = centroids.len() * CATALOG_PER_CENTROID;
-    let mut catalog: Vec<(f32, f32)> = Vec::with_capacity(budget.min(inds.len()));
-    for &i in &inds {
-        if catalog.len() >= budget {
-            break;
-        }
-        let s = &stars[i];
-        let ra = (s.ra_rad as f64).to_degrees();
-        let dec = (s.dec_rad as f64).to_degrees();
-        if let Some((x, y)) = sol.world_to_pixel(ra, dec) {
-            if x.abs() <= hw && y.abs() <= hh {
-                catalog.push((x as f32, y as f32));
-            }
+    // Reserve the actual solver associations before pairing other stars.
+    // A nearest neighbour can be a different star in a crowded field.
+    let mut references = std::collections::HashMap::new();
+    for (&id, &ci) in sol
+        .matched_catalog_ids
+        .iter()
+        .zip(&sol.matched_centroid_indices)
+    {
+        if ci < centroids.len() {
+            references.insert(id, ci);
         }
     }
-
-    let xy: Vec<(f32, f32)> = centroids.iter().map(|c| (c.x, c.y)).collect();
-    let paired = pair_nearest(&xy, &catalog, radius_px);
+    let mut projections = vec![None; centroids.len()];
+    let mut catalog = Vec::with_capacity(budget.min(inds.len()));
+    for i in inds {
+        let s = &stars[i];
+        if catalog.len() >= budget && references.is_empty() {
+            break;
+        }
+        let reference = references.remove(&s.id);
+        if reference.is_none() && catalog.len() >= budget {
+            continue;
+        }
+        let Some((x, y)) = sol.world_to_pixel(
+            (s.ra_rad as f64).to_degrees(),
+            (s.dec_rad as f64).to_degrees(),
+        ) else {
+            continue;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let star = Projection {
+            id: s.id,
+            x: x as f32,
+            y: y as f32,
+            mag: s.mag,
+        };
+        if let Some(ci) = reference {
+            projections[ci] = Some(star);
+        } else if x.abs() <= hw && y.abs() <= hh {
+            catalog.push(star);
+        }
+    }
+    let mut xy: Vec<_> = centroids.iter().map(|c| (c.x, c.y)).collect();
+    for &i in &sol.matched_centroid_indices {
+        if let Some(p) = xy.get_mut(i) {
+            *p = (f32::NAN, f32::NAN);
+        }
+    }
+    let positions: Vec<_> = catalog.iter().map(|s| (s.x, s.y)).collect();
+    for (slot, pair) in projections
+        .iter_mut()
+        .zip(pair_nearest(&xy, &positions, radius_px))
+    {
+        if let Some((i, _)) = pair {
+            *slot = Some(catalog[i]);
+        }
+    }
+    let paired: Vec<_> = projections
+        .iter()
+        .zip(centroids)
+        .map(|(p, c)| p.map(|s| (s.x - c.x).powi(2) + (s.y - c.y).powi(2)))
+        .collect();
     let masses: Vec<Option<f32>> = centroids.iter().map(|c| c.mass).collect();
     let tested = tested_set(&masses, db.props.verification_stars_per_fov as usize);
     let states = classify(&sol.matched_centroid_indices, &tested, &paired);
@@ -200,9 +262,19 @@ pub fn match_field(
         .iter()
         .flatten()
         .fold((0.0f64, 0usize), |(s, n), &d2| (s + d2 as f64, n + 1));
-    let rms_px = if n > 0 { (sum / n as f64).sqrt() as f32 } else { 0.0 };
+    let rms_px = if n > 0 {
+        (sum / n as f64).sqrt() as f32
+    } else {
+        0.0
+    };
 
-    FieldMatch { states, identified, rms_px, radius_px }
+    FieldMatch {
+        projections,
+        states,
+        identified,
+        rms_px,
+        radius_px,
+    }
 }
 
 #[cfg(test)]
@@ -216,7 +288,7 @@ mod tests {
         let p = pair_nearest(&centroids, &catalog, 2.0);
         assert!(p[0].is_some() && p[1].is_some());
         assert!(p[2].is_none(), "no star within the radius");
-        assert!((p[0].unwrap() - 0.05).abs() < 1e-4);
+        assert!((p[0].unwrap().1 - 0.05).abs() < 1e-4);
     }
 
     #[test]
@@ -242,8 +314,14 @@ mod tests {
     fn empty_and_degenerate_inputs_pair_nothing() {
         assert!(pair_nearest(&[], &[(0.0, 0.0)], 2.0).is_empty());
         assert_eq!(pair_nearest(&[(0.0, 0.0)], &[], 2.0), vec![None]);
-        assert_eq!(pair_nearest(&[(0.0, 0.0)], &[(0.0, 0.0)], f32::NAN), vec![None]);
-        assert_eq!(pair_nearest(&[(f32::NAN, 0.0)], &[(0.0, 0.0)], 2.0), vec![None]);
+        assert_eq!(
+            pair_nearest(&[(0.0, 0.0)], &[(0.0, 0.0)], f32::NAN),
+            vec![None]
+        );
+        assert_eq!(
+            pair_nearest(&[(f32::NAN, 0.0)], &[(0.0, 0.0)], 2.0),
+            vec![None]
+        );
     }
 
     #[test]

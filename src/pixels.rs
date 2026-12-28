@@ -23,6 +23,14 @@ pub enum Pixels {
 }
 
 impl Pixels {
+    pub fn same_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::U16(a), Self::U16(b)) => Arc::ptr_eq(a, b),
+            (Self::F32(a), Self::F32(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Pixels::U16(v) => v.len(),

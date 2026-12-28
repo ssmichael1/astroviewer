@@ -5,7 +5,7 @@ use super::{focus_ring, Palette, CONTROL_H};
 pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, pal: &Palette) -> egui::Response {
     let height = CONTROL_H;
     let box_size = 18.0;
-    let r = egui::CornerRadius::same(6);
+    let r = egui::CornerRadius::same(4);
     let font = egui::FontId::proportional(13.0);
 
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.text_primary);

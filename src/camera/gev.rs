@@ -267,9 +267,6 @@ pub struct GevHandle {
     /// Running total of GVSP datagram bytes received (mirror of
     /// `RxShared::bytes`); the UI derives a smoothed receive rate from deltas.
     pub received_bytes: Arc<AtomicU64>,
-    /// Set by the UI while recording so the capture thread never skips a
-    /// frame's decode (the recorder wants every frame it can get).
-    pub recording: Arc<AtomicBool>,
     /// Return path for spent `u16` decode buffers. The UI thread sends a frame's
     /// inner `Vec<u16>` here once it replaces the frame and holds the only
     /// reference; the capture thread reuses it, so a warm pipeline decodes with
@@ -384,7 +381,7 @@ fn sane_range(lo: f64, hi: f64) -> bool {
 /// and spawn the capture thread.
 pub fn start_camera(
     info: &GevDeviceInfo,
-    frame_tx: Sender<FrameData>,
+    frame_tx: crate::FrameSender,
     log_tx: Sender<LogEntry>,
 ) -> anyhow::Result<GevHandle> {
     // A camera connected by bare IP carries no identity; ask it directly
@@ -516,7 +513,7 @@ fn probe_packet_size(
 pub(crate) fn start_camera_at(
     gvcp_addr: SocketAddr,
     cam_name: String,
-    frame_tx: Sender<FrameData>,
+    frame_tx: crate::FrameSender,
     log_tx: Sender<LogEntry>,
 ) -> anyhow::Result<GevHandle> {
     let ip = match gvcp_addr.ip() {
@@ -709,17 +706,15 @@ pub(crate) fn start_camera_at(
 
     let snapshot = controls.clone();
     let drop_stats = Arc::new(GevDropStats::default());
-    let recording = Arc::new(AtomicBool::new(false));
     let received_bytes = Arc::new(AtomicU64::new(0));
     let drop_stats_thread = Arc::clone(&drop_stats);
-    let recording_thread = Arc::clone(&recording);
     let received_bytes_thread = Arc::clone(&received_bytes);
     let join_handle = std::thread::Builder::new()
         .name("gev-capture".into())
         .spawn(move || {
             capture_loop(
                 dev, socket, genapi, packet_payload, &cam_name, frame_tx, cmd_rx, controls_tx,
-                snapshot, drop_stats_thread, recording_thread, received_bytes_thread,
+                snapshot, drop_stats_thread, received_bytes_thread,
                 buffer_return_rx, log_tx,
             );
         })?;
@@ -730,7 +725,6 @@ pub(crate) fn start_camera_at(
         controls_rx,
         drop_stats,
         received_bytes,
-        recording,
         buffer_return: buffer_return_tx,
         join_handle: Some(join_handle),
     })
@@ -1678,12 +1672,11 @@ fn capture_loop(
     mut genapi: Option<GenApi>,
     packet_payload: usize,
     cam_name: &str,
-    frame_tx: Sender<FrameData>,
+    frame_tx: crate::FrameSender,
     cmd_rx: Receiver<GevCmd>,
     controls_tx: Sender<Vec<GevControl>>,
     mut snapshot: Vec<GevControl>,
     drop_stats: Arc<GevDropStats>,
-    recording: Arc<AtomicBool>,
     received_bytes: Arc<AtomicU64>,
     // Spent `u16` decode buffers returned by the UI thread; pulled from here to
     // decode into, allocating only when the pool is empty. Never blocks.
@@ -1999,10 +1992,10 @@ fn capture_loop(
             },
         };
         // If the UI still holds the previous frame, decoding this one only to
-        // have `frame_tx.try_send` drop it is wasted work — the two O(pixels)
+        // have the display queue drop it is wasted work — the two O(pixels)
         // passes of decode + stats never reach the screen. Skip it unless we're
         // recording, in which case we keep every frame for the recorder.
-        if frame_tx.is_full() && !recording.load(Ordering::Relaxed) {
+        if frame_tx.can_skip_decode() {
             let _ = recycle.try_send(payload);
             drop_stats.decode_skipped.fetch_add(1, Ordering::Relaxed);
             trace_tick(trace, &mut tr, &shared, &drop_stats, frames, &log_tx);
@@ -2032,10 +2025,9 @@ fn capture_loop(
                 // `buf` is moved into the frame and comes back via the pool once
                 // the UI replaces this frame and the Arc is uniquely owned again.
                 let frame = FrameData::new_u16(buf, w, h, bit_depth);
-                match frame_tx.try_send(frame) {
+                match frame_tx.deliver(frame) {
                     Ok(()) => {}
-                    Err(_) if frame_tx.is_empty() => {
-                        // Send failed on an empty channel: the receiver is gone.
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                         shutdown(&mut dev, &mut genapi);
                         if let Some(jh) = rx_join { let _ = jh.join(); }
                         return;
@@ -2600,7 +2592,7 @@ mod tests {
         let addr = SocketAddr::new(IpAddr::V4(std::env::var("GEV_TEST_IP").ok().and_then(|s| s.parse().ok()).unwrap_or(Ipv4Addr::LOCALHOST)), port);
         let (frame_tx, frame_rx) = bounded::<FrameData>(2);
         let (log_tx, log_rx) = bounded::<LogEntry>(256);
-        let mut handle = start_camera_at(addr, "fake".into(), frame_tx, log_tx).expect("start_camera_at");
+        let mut handle = start_camera_at(addr, "fake".into(), frame_tx.into(), log_tx).expect("start_camera_at");
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut frames = 0;
         while Instant::now() < deadline && frames < 3 {

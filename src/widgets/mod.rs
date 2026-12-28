@@ -3,11 +3,14 @@ mod checkbox;
 mod combo_box;
 mod slider;
 mod themes;
+mod transport;
 
-pub use button::{icon_button, primary_button, styled_button};
+pub use transport::{aperture, transport_button, zoom_control, Icon};
+
+pub use button::{primary_button, styled_button};
 pub use checkbox::styled_checkbox;
 #[allow(unused_imports)]
-pub use combo_box::{combo_box, combo_box_dyn};
+pub use combo_box::{combo_box, combo_box_dyn, colormap_combo};
 #[allow(unused_imports)]
 pub use slider::{styled_slider, styled_slider_bare, styled_slider_f64, styled_slider_log, styled_slider_log_bare, styled_slider_log_f, styled_slider_u32};
 
@@ -76,10 +79,8 @@ pub struct Palette {
     pub toolbar_border: egui::Color32,
     pub statusbar_fill: egui::Color32,
     pub statusbar_border: egui::Color32,
-    pub section_header_fill: egui::Color32,
     pub section_header_text: egui::Color32,
     pub section_border: egui::Color32,
-    pub section_body_fill: egui::Color32,
 
     // Bottom panel tabs
     pub tab_bar: egui::Color32,
@@ -89,6 +90,9 @@ pub struct Palette {
     pub tab_inactive_text: egui::Color32,
 
     // Histogram plot
+    pub range_min: egui::Color32,
+    pub range_max: egui::Color32,
+    pub preview_tint: egui::Color32,
     pub plot_line: egui::Color32,
     pub plot_bg: egui::Color32,
 
@@ -97,9 +101,9 @@ pub struct Palette {
     pub status_warn: egui::Color32,
     pub status_err: egui::Color32,
 
-    // Image overlays: centroid ellipses run dim → bright with star mass;
-    // matched-star crosshairs, catalog circles, text labels, and the ROI
-    // drag outline each have their own.
+    // Symbols remain distinct in Night mode even without color contrast.
+    pub overlay_faint: egui::Color32,
+    pub overlay_prediction: egui::Color32,
     pub overlay_dim: egui::Color32,
     pub overlay_bright: egui::Color32,
     pub overlay_matched: egui::Color32,
@@ -193,7 +197,7 @@ pub fn value_box(ui: &mut egui::Ui, width: f32, dv: egui::DragValue<'_>, pal: &P
             v.weak_bg_fill = fill;
             v.bg_fill = fill;
             v.bg_stroke = egui::Stroke::new(1.0, stroke);
-            v.corner_radius = egui::CornerRadius::same(6);
+            v.corner_radius = egui::CornerRadius::same(4);
             v.expansion = 0.0;
         }
         ui.add(dv)

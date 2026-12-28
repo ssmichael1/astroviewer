@@ -4235,9 +4235,9 @@ dependencies = [
 
 [[package]]
 name = "tetra3"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "439c5032c003729d0f8cfa9b17ad9994e650bcde184b655a67ce98132a8e4f8a"
+checksum = "0135c53b41caa6ce859b8ec20bbdb0161b9e71233eb1c60c6d6fd8c67e608835"
 dependencies = [
  "image",
  "log",
@@ -4706,7 +4706,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64",

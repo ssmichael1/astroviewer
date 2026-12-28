@@ -40,10 +40,8 @@ impl Palette {
             toolbar_border: border_dim,
             statusbar_fill: bg_dark,
             statusbar_border: border_dim,
-            section_header_fill: egui::Color32::from_rgb(40, 14, 14),
             section_header_text: egui::Color32::from_rgb(160, 60, 60),
             section_border: border_dim,
-            section_body_fill: bg_mid,
 
             tab_bar: bg_dark,
             tab_active_bg: egui::Color32::from_rgb(30, 10, 10),
@@ -51,6 +49,9 @@ impl Palette {
             tab_active_text: egui::Color32::from_rgb(180, 70, 70),
             tab_inactive_text: egui::Color32::from_rgb(100, 40, 40),
 
+            range_min: red_accent,
+            range_max: egui::Color32::from_rgb(244, 86, 64),
+            preview_tint: text_bright,
             plot_line: red_accent,
             plot_bg: bg_dark,
 
@@ -59,6 +60,8 @@ impl Palette {
             status_ok: red_accent_light,
             status_warn: egui::Color32::from_rgb(230, 80, 30),
             status_err: egui::Color32::from_rgb(255, 40, 40),
+            overlay_prediction: red_accent_light,
+            overlay_faint: text_dim,
             overlay_dim: egui::Color32::from_rgb(120, 30, 30),
             overlay_bright: egui::Color32::from_rgb(255, 80, 50),
             overlay_matched: egui::Color32::from_rgb(220, 70, 60),
@@ -68,7 +71,7 @@ impl Palette {
 
             image_bg: egui::Color32::from_rgb(5, 2, 2),
 
-            check_mark: egui::Color32::from_rgb(200, 80, 80),
+            check_mark: bg_dark,
 
             combo_text: text_bright,
             combo_bg: bg_raised,
@@ -79,12 +82,12 @@ impl Palette {
             combo_popup_border: border_dim,
             combo_item_selected_bg: egui::Color32::from_rgb(60, 20, 20),
             combo_item_hover_bg: red_accent,
-            combo_item_hover_text: egui::Color32::from_rgb(220, 90, 90),
+            combo_item_hover_text: bg_dark,
             combo_chevron: text_dim,
 
             slider_track: egui::Color32::from_rgb(50, 20, 20),
             slider_track_top: egui::Color32::from_rgb(40, 15, 15),
-            slider_handle: bg_raised,
+            slider_handle: text_bright,
             slider_handle_hover: bg_hover,
             slider_handle_shadow: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 40),
             slider_handle_highlight: egui::Color32::from_rgba_unmultiplied(100, 30, 30, 60),

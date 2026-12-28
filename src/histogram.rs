@@ -4,6 +4,7 @@
 pub const NUM_BINS: usize = 4096;
 
 /// Histogram computation for mono image data.
+#[derive(Clone)]
 pub struct Histogram {
     pub edges: Vec<f32>,
     pub counts: Vec<u64>,

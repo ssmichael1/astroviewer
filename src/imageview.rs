@@ -4,7 +4,6 @@ use egui::{self, Color32, ColorImage, Pos2, Rect, Sense, Stroke, StrokeKind, Tex
 use rayon::prelude::*;
 
 use crate::colormaps::{Colormap, ColormapKind};
-use crate::overlays::{self, OverlayItem};
 use crate::pixels::Pixels;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +32,6 @@ pub struct DisplayParams {
     pub show_colorbar: bool,
     pub axes_text_color: Color32,
     pub axes_stroke_color: Color32,
-    pub overlay_colors: overlays::OverlayColors,
     pub roi_color: Color32,
 }
 
@@ -49,7 +47,6 @@ impl Default for DisplayParams {
             show_colorbar: true,
             axes_text_color: Color32::from_rgb(51, 51, 51),
             axes_stroke_color: Color32::from_rgb(97, 97, 97),
-            overlay_colors: overlays::OverlayColors::default(),
             roi_color: Color32::from_rgba_unmultiplied(255, 255, 0, 128),
         }
     }
@@ -57,6 +54,8 @@ impl Default for DisplayParams {
 
 /// Result of rendering the image widget — reports mouse interaction.
 pub struct ImageViewResponse {
+    #[cfg(feature="starsolve")]
+    pub view: Option<(egui::Response,Rect)>,
     pub hovered_pixel: Option<(u32, u32)>,
     pub hovered_value: Option<f32>,
 }
@@ -134,13 +133,13 @@ impl BinSample for f32 {
 /// column-wise first (one vectorized add per source pixel), then reduces the
 /// column sums in runs of `bin`; the runtime block width only enters that
 /// second, `bin`× smaller pass.
-fn bin_mean_shade<T: BinSample>(
+fn bin_mean_shade<T: BinSample, U: Send>(
     src: &[T],
     w: usize,
     h: usize,
     bin: usize,
-    dst: &mut [Color32],
-    shade: impl Fn(f32) -> Color32 + Sync,
+    dst: &mut [U],
+    shade: impl Fn(f32) -> U + Sync,
 ) {
     let bw = w.div_ceil(bin);
     let bh = h.div_ceil(bin);
@@ -249,13 +248,52 @@ struct TransferMap {
 impl TransferMap {
     #[inline]
     fn t(&self, val: f32) -> f32 {
-        let mut t = ((val - self.scale_min) * self.inv_range).clamp(0.0, 1.0);
+        self.curve(self.normalize(val))
+    }
+
+    #[inline]
+    fn normalize(&self, val: f32) -> f32 {
+        ((val - self.scale_min) * self.inv_range).clamp(0., 1.)
+    }
+
+    // For monotone stretch functions, intervals with identical endpoint
+    // indices map entirely to one LUT entry. Evaluate boundary intervals
+    // directly so binning this lookup never quantizes a measured sample.
+    fn indexer(self) -> impl Fn(f32) -> u8 + Sync {
+        const N: usize = 8192;
+        let curve = move |t| (self.curve(t).clamp(0., 1.) * 255.) as u8;
+        let simple = self.transfer == TransferFn::Linear && !self.apply_gamma;
+        let table: Vec<_> = if simple {
+            Vec::new()
+        } else {
+            (0..=N).map(|i| curve(i as f32 / N as f32)).collect()
+        };
+        move |x| {
+            let t = self.normalize(x);
+            if simple || !t.is_finite() {
+                return curve(t);
+            }
+            let i = ((t * N as f32) as usize).min(N - 1);
+            if table[i] == table[i + 1] {
+                table[i]
+            } else {
+                curve(t)
+            }
+        }
+    }
+
+    #[inline]
+    fn curve(&self, mut t: f32) -> f32 {
         match self.transfer {
             TransferFn::Linear => {
-                if self.apply_gamma { t = t.powf(self.inv_gamma); }
+                if self.apply_gamma {
+                    t = t.powf(self.inv_gamma);
+                }
             }
             TransferFn::Asinh => {
-                t = (((self.asinh_alpha * (t - self.asinh_o)).asinh() - self.asinh_lo) * self.asinh_norm).clamp(0.0, 1.0);
+                t = (((self.asinh_alpha * (t - self.asinh_o)).asinh() - self.asinh_lo)
+                    * self.asinh_norm)
+                    .clamp(0.0, 1.0);
             }
         }
         t
@@ -295,6 +333,44 @@ const DISPLAY_TEXTURE: TextureOptions = TextureOptions {
     mipmap_mode: None,
 };
 
+/// Use the main view's transfer and native samples, including partial ROIs.
+pub fn shade_roi(
+    mono: &Pixels,
+    width: u32,
+    roi: [u32; 4],
+    params: &DisplayParams,
+    cmap: &Colormap,
+) -> ColorImage {
+    let [x, y, right, bottom] = roi;
+    let w = (right - x + 1) as usize;
+    let h = (bottom - y + 1) as usize;
+    let index = Shading::new(params, cmap).transfer_map().indexer();
+    let colors = cmap.lut.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    let mut image = ColorImage::filled([w, h], Color32::BLACK);
+    image
+        .pixels_mut()
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(j, row)| {
+            let base = (y as usize + j) * width as usize + x as usize;
+            for (i, out) in row.iter_mut().enumerate() {
+                *out = colors[index(mono.value_at(base + i).unwrap_or_default()) as usize];
+            }
+        });
+    image
+}
+
+/// Source bounds, exclusive at right and bottom. Keep a small border for
+/// linear filtering and align to tiles to avoid rebuilding on tiny pans.
+fn visible_region(view: Rect, image: Rect, width: u32, height: u32) -> [u32; 4] {
+    let scale = Vec2::new(width as f32, height as f32) / image.size();
+    let min = (view.min - image.min) * scale;
+    let max = (view.max - image.min) * scale;
+    let start = |v: f32| ((v - 1.) as u32 / 64) * 64;
+    let end = |v: f32| ((v + 1.).ceil() as u32).next_multiple_of(64);
+    [start(min.x), start(min.y), end(max.x).min(width), end(max.y).min(height)]
+}
+
 /// Holds the texture and cached rendering state.
 pub struct ImageViewer {
     texture: Option<TextureHandle>,
@@ -306,6 +382,13 @@ pub struct ImageViewer {
     image: Arc<ColorImage>,
     /// Key the current `image`/texture were computed from.
     rgba_key: Option<RgbaKey>,
+    texture_region: Option<[u32; 4]>,
+    /// Display-resolution means for a paused or single-image source only.
+    means: Vec<f32>,
+    means_key: Option<(u64,u32,u32,u32)>,
+    /// Normalized indices let palette changes skip float gamma/asinh.
+    indices: Vec<u8>,
+    indices_key: Option<RgbaKey>,
     /// Value → color table for `u16` frames (one entry per possible sample),
     /// and the shading it was built for. Rebuilt only when a display
     /// parameter changes (~1 ms); recoloring a frame is then a table lookup
@@ -336,6 +419,9 @@ impl ImageViewer {
             texture: None,
             image: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)),
             rgba_key: None,
+            texture_region: None,
+            means: Vec::new(), means_key: None,
+            indices: Vec::new(), indices_key: None,
             lut: Vec::new(),
             lut_shading: None,
             roi_start: None,
@@ -392,9 +478,11 @@ impl ImageViewer {
         height: u32,
         params: &DisplayParams,
         colormap: &Colormap,
-        overlay_items: &[OverlayItem],
+        still: bool,
     ) -> ImageViewResponse {
         let mut response = ImageViewResponse {
+            #[cfg(feature="starsolve")]
+            view: None,
             hovered_pixel: None,
             hovered_value: None,
         };
@@ -472,9 +560,18 @@ impl ImageViewer {
         // crosses an integer ratio rebuilds; ordinary repaints do not.
         let bin = display_bin_factor(width, display_w * ui.ctx().pixels_per_point()).min(width).min(height).max(1);
         let key = RgbaKey::new(frame_serial, width, height, bin, params, colormap);
-        if self.rgba_key != Some(key) || self.texture.is_none() {
+        let region = (bin == 1 && self.zoom >= 1.5)
+            .then(|| visible_region(view_rect, image_rect, width, height));
+        if self.rgba_key != Some(key) || self.texture_region != region || self.texture.is_none() {
+            if let Some(bounds) = region {
+                self.update_region(mono_data, key, bounds, colormap);
+            } else if still || self.rgba_key.is_some_and(|old| old.frame_serial==frame_serial) {
+                self.shade_still(key,mono_data,colormap);
+            } else {
+                self.update_rgba(mono_data, width, height, bin, params, colormap);
+            }
+            self.texture_region = region;
             self.rgba_key = Some(key);
-            self.update_rgba(mono_data, width, height, bin, params, colormap);
             match &mut self.texture {
                 Some(tex) => tex.set(self.image.clone(), DISPLAY_TEXTURE),
                 None => {
@@ -489,11 +586,17 @@ impl ImageViewer {
         // The binned texture covers ceil(w/bin)·bin source columns, up to
         // bin−1 more than the frame has. Map only the frame's extent onto
         // `image_rect` so hover, ROI and overlay geometry stay exact.
+        let [left, top, right, bottom] = region.unwrap_or([0, 0, width, height]);
+        let pixel_size = image_rect.size() / Vec2::new(width as f32, height as f32);
+        let texture_rect = Rect::from_min_max(
+            image_rect.min + Vec2::new(left as f32, top as f32) * pixel_size,
+            image_rect.min + Vec2::new(right as f32, bottom as f32) * pixel_size,
+        );
         let uv_max = {
             let [bw, bh] = self.image.resolution();
             Pos2::new(
-                width as f32 / (bw as u32 * bin) as f32,
-                height as f32 / (bh as u32 * bin) as f32,
+                (right - left) as f32 / (bw as u32 * bin) as f32,
+                (bottom - top) as f32 / (bh as u32 * bin) as f32,
             )
         };
 
@@ -506,7 +609,7 @@ impl ImageViewer {
         if let Some(tex) = &self.texture {
             clipped.image(
                 tex.id(),
-                image_rect,
+                texture_rect,
                 Rect::from_min_max(Pos2::new(0.0, 0.0), uv_max),
                 Color32::WHITE,
             );
@@ -581,29 +684,8 @@ impl ImageViewer {
             }
         }
 
-        // Draw overlays
-        if !overlay_items.is_empty() {
-            let img_cx = width as f32 / 2.0;
-            let img_cy = height as f32 / 2.0;
-            let scale_x = display_w / width as f32;
-            let scale_y = display_h / height as f32;
-
-            let to_screen = |ox: f32, oy: f32| -> Pos2 {
-                // Convert from image-center origin to screen coords
-                let px = ox + img_cx;
-                let py = oy + img_cy;
-                Pos2::new(
-                    image_rect.min.x + px * scale_x,
-                    image_rect.min.y + py * scale_y,
-                )
-            };
-
-            let max_mass = overlay_items.iter().filter_map(|item| {
-                if let OverlayItem::Centroid { mass, .. } = item { Some(*mass) } else { None }
-            }).fold(0.0_f32, f32::max);
-
-            overlays::draw_overlays(&clipped, overlay_items, to_screen, scale_x, max_mass, 1.0, &params.overlay_colors);
-        }
+        #[cfg(feature="starsolve")]
+        { response.view=Some((resp,image_rect)); }
 
         // Draw colorbar
         if params.show_colorbar {
@@ -614,6 +696,65 @@ impl ImageViewer {
         ui.allocate_rect(Rect::from_min_size(origin, available), Sense::hover());
 
         response
+    }
+
+    /// Cache only display samples. ROI, measurements and the recorder
+    /// always use native pixels. Moving frames keep the fused one-pass path.
+    fn shade_still(&mut self, key: RgbaKey, mono: &Pixels, cmap: &Colormap) {
+        let (w, h, b) = (key.width as usize, key.height as usize, key.bin as usize);
+        let size = [w.div_ceil(b), h.div_ceil(b)];
+        let n = size[0] * size[1];
+        let mut transfer_key = key;
+        transfer_key.shading.colormap = ColormapKind::Grayscale;
+        if self.indices_key != Some(transfer_key) {
+            let map = key.shading.transfer_map();
+            let index = map.indexer();
+            self.indices.resize(n, 0);
+            let means_key = (key.frame_serial, key.width, key.height, key.bin);
+            if b > 1 && self.means_key != Some(means_key) {
+                self.means.resize(n, 0.);
+                match mono {
+                    Pixels::U16(v) => bin_mean_shade(v.as_slice(), w, h, b, &mut self.means, |m| {
+                        (m + 0.5).floor()
+                    }),
+                    Pixels::F32(v) => bin_mean_shade(v.as_slice(), w, h, b, &mut self.means, |m| m),
+                }
+                self.means_key = Some(means_key);
+            }
+            match mono {
+                Pixels::U16(v) => {
+                    let table: Vec<_> = (0..=u16::MAX).map(|x| index(x as f32)).collect();
+                    self.indices.par_iter_mut().enumerate().for_each(|(i, d)| {
+                        *d = table[if b == 1 {
+                            v[i] as usize
+                        } else {
+                            (self.means[i] as usize).min(65535)
+                        }];
+                    });
+                }
+                Pixels::F32(v) => {
+                    let values = if b == 1 {
+                        v.as_slice()
+                    } else {
+                        self.means.as_slice()
+                    };
+                    self.indices
+                        .par_iter_mut()
+                        .zip(values)
+                        .for_each(|(d, &x)| *d = index(x));
+                }
+            }
+            self.indices_key = Some(transfer_key);
+        }
+        let colors = cmap.lut.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        let img = Arc::make_mut(&mut self.image);
+        if img.resolution() != size {
+            *img = ColorImage::filled(size, Color32::BLACK);
+        }
+        img.pixels_mut()
+            .par_iter_mut()
+            .zip(&self.indices)
+            .for_each(|(d, &i)| *d = colors[i as usize]);
     }
 
     /// Recolor the frame into `self.image`, mean-binned by `bin` (see
@@ -637,15 +778,27 @@ impl ImageViewer {
         params: &DisplayParams,
         colormap: &Colormap,
     ) {
-        let (w, h) = (width as usize, height as usize);
-        let bin = (bin.max(1) as usize).min(w.max(1)).min(h.max(1));
-        let (bw, bh) = (w.div_ceil(bin), h.div_ceil(bin));
-        let shading = Shading::new(params, colormap);
-        let shade = shading.shader(colormap);
+        let key = RgbaKey::new(0, width, height, bin, params, colormap);
+        self.update_region(mono_data, key, [0, 0, width, height], colormap);
+    }
 
+    fn update_region(&mut self, mono_data: &Pixels, key: RgbaKey, region: [u32; 4], colormap: &Colormap) {
+        let [x, y, right, bottom] = region;
+        let stride = key.width as usize;
+        let offset = y as usize * stride + x as usize;
+        let (w, h) = ((right - x) as usize, (bottom - y) as usize);
+        let bin = (key.bin.max(1) as usize).min(w.max(1)).min(h.max(1));
+        debug_assert!(bin == 1 || region == [0, 0, key.width, key.height]);
+        let (bw, bh) = (w.div_ceil(bin), h.div_ceil(bin));
+        let shading = key.shading;
         if matches!(mono_data, Pixels::U16(_)) {
-            self.ensure_lut(shading, &shade);
+            self.ensure_lut(shading, &shading.shader(colormap));
         }
+        let index = matches!(mono_data, Pixels::F32(_)).then(||shading.transfer_map().indexer());
+        let shade=|x| {
+            let [r,g,b]=colormap.lut[index.as_ref().unwrap()(x) as usize];
+            Color32::from_rgb(r,g,b)
+        };
 
         let img = Arc::make_mut(&mut self.image);
         if img.resolution() != [bw, bh] {
@@ -671,7 +824,7 @@ impl ImageViewer {
                 let lut = &self.lut;
                 pixels
                     .par_chunks_mut(w)
-                    .zip(v.as_slice().par_chunks(w))
+                    .zip(v[offset..].par_chunks(stride))
                     .for_each(|(dst, src)| {
                         for (d, &s) in dst.iter_mut().zip(src) {
                             *d = lut[s as usize];
@@ -681,7 +834,7 @@ impl ImageViewer {
             Pixels::F32(v) => {
                 pixels
                     .par_chunks_mut(w)
-                    .zip(v.as_slice().par_chunks(w))
+                    .zip(v[offset..].par_chunks(stride))
                     .for_each(|(dst, src)| {
                         for (d, &s) in dst.iter_mut().zip(src) {
                             *d = shade(s);
@@ -779,14 +932,16 @@ impl ImageViewer {
         // expands the range, sparse where it compresses it).
         let n_segments = 128;
         let seg_height = bar_height / n_segments as f32;
+        let mut mesh=egui::Mesh::default();
         for i in 0..n_segments {
             let t = 1.0 - i as f32 / n_segments as f32;
             let rgb = colormap.lookup(t);
             let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
             let y = bar_top + i as f32 * seg_height;
             let rect = Rect::from_min_size(Pos2::new(bar_x, y), Vec2::new(bar_width, seg_height));
-            painter.rect_filled(rect, 0.0, color);
+            mesh.add_colored_rect(rect, color);
         }
+        painter.add(mesh);
 
         // Border
         let bar_rect = Rect::from_min_size(Pos2::new(bar_x, bar_top), Vec2::new(bar_width, bar_height));
@@ -845,6 +1000,35 @@ mod tests {
     use crate::colormaps::ColormapKind;
     use std::sync::Arc;
 
+    #[test]
+    fn zoomed_texture_matches_full_frame_after_panning_to_edge() {
+        let (w, h) = (321, 197);
+        let image = Rect::from_min_size(Pos2::new(-100., -200.), Vec2::new(642., 394.));
+        let view = Rect::from_min_size(Pos2::new(342., 74.), Vec2::new(200., 120.));
+        let region = visible_region(view, image, w, h);
+        assert_eq!(region, [192, 128, w, h]);
+        let cmap = Colormap::new(ColormapKind::Viridis);
+        let params = DisplayParams { transfer: TransferFn::Asinh, ..Default::default() };
+        let key = RgbaKey::new(1, w, h, 1, &params, &cmap);
+        for mono in [
+            Pixels::U16(Arc::new((0..w*h).map(|x| x as u16).collect())),
+            Pixels::F32(Arc::new((0..w*h).map(|x| x as f32 + 0.5).collect())),
+        ] {
+            let mut viewer = ImageViewer::new();
+            viewer.update_rgba(&mono, w, h, 1, &params, &cmap);
+            let full = viewer.image.clone();
+            for bounds in [[0, 0, 128, 64], region] {
+                viewer.update_region(&mono, key, bounds, &cmap);
+                let [x, y, right, bottom] = bounds.map(|i| i as usize);
+                assert_eq!(viewer.image.resolution(), [right - x, bottom - y]);
+                for (j, row) in viewer.image.pixels().chunks_exact(right - x).enumerate() {
+                    let base = (y + j) * w as usize;
+                    assert_eq!(row, &full.pixels()[base + x..base + right]);
+                }
+            }
+        }
+    }
+
     /// Recoloring a `u16` frame must produce byte-for-byte identical RGBA to the
     /// same pixels widened to `f32`. This is the display half of the dual-type
     /// equivalence guarantee: a `u16` GigE frame looks exactly as it did when
@@ -863,6 +1047,108 @@ mod tests {
 
         assert_eq!(px_u, vf.image.pixels(), "u16 vs f32 pixels differ for {kind:?}");
         assert_eq!(vu.image.resolution(), [w as usize, h as usize]);
+    }
+
+    #[test]
+    fn fast_transfer_matches_exact_shader_and_roi() {
+        for gamma in [0.1, 1., 2.2, 100., 1000.] {
+            for transfer in [TransferFn::Linear, TransferFn::Asinh] {
+                let params = DisplayParams {
+                    transfer,
+                    gamma,
+                    scale_min: -3.,
+                    scale_max: 120.,
+                    asinh_offset: 35.,
+                    ..Default::default()
+                };
+                let cmap = Colormap::new(ColormapKind::Viridis);
+                let map = Shading::new(&params, &cmap).transfer_map();
+                let index = map.indexer();
+                for i in -10000..125000 {
+                    let x = i as f32 / 1000.;
+                    assert_eq!(index(x), (map.t(x) * 255.) as u8);
+                }
+                let mono = Pixels::F32(Arc::new(vec![0., 1., 2., 3., 4., 5.]));
+                let roi = shade_roi(&mono, 3, [1, 0, 2, 1], &params, &cmap);
+                let shade = Shading::new(&params, &cmap).shader(&cmap);
+                assert_eq!(roi.pixels(), &[shade(1.), shade(2.), shade(4.), shade(5.)]);
+            }
+        }
+    }
+
+    #[test]
+    fn still_cache_matches_streaming_after_palette_scale_and_frame_changes() {
+        let mut cached = ImageViewer::new();
+        let mut reference = ImageViewer::new();
+        let mut params = DisplayParams {
+            scale_min: 10.,
+            scale_max: 400.,
+            ..Default::default()
+        };
+        let raw: Vec<_> = (0..17 * 13).map(|i| (i * 3) as u16).collect();
+        for (serial, mono) in [
+            Pixels::U16(Arc::new(raw.clone())),
+            Pixels::F32(Arc::new(raw.iter().map(|&x| x as f32 - 34.75).collect())),
+        ]
+        .iter()
+        .enumerate()
+        {
+            for bin in [1, 3, 2] {
+                for transfer in [TransferFn::Linear, TransferFn::Asinh] {
+                    params.transfer = transfer;
+                    params.gamma = 2.2;
+                    params.scale_min += 1.;
+                    for kind in [ColormapKind::Viridis, ColormapKind::Hot] {
+                        let cmap = Colormap::new(kind);
+                        let key = RgbaKey::new(serial as u64, 17, 13, bin, &params, &cmap);
+                        cached.shade_still(key, mono, &cmap);
+                        reference.update_rgba(mono, 17, 13, bin, &params, &cmap);
+                        assert_eq!(cached.image.pixels(), reference.image.pixels());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn palette_change_bench() {
+        let (w, h) = (6224, 4168);
+        let mono = Pixels::F32(Arc::new((0..w * h).map(|i| (i % 4096) as f32).collect()));
+        let params = DisplayParams {
+            scale_max: 4095.,
+            transfer: TransferFn::Asinh,
+            gamma: 100.,
+            ..Default::default()
+        };
+        let mut viewer = ImageViewer::new();
+        let maps = [
+            Colormap::new(ColormapKind::Hot),
+            Colormap::new(ColormapKind::Viridis),
+        ];
+        for bin in [1, 3] {
+            for cached in [false, true] {
+                let mut times = Vec::new();
+                for i in 0..9 {
+                    let map = &maps[i % 2];
+                    let start = std::time::Instant::now();
+                    if cached {
+                        viewer.shade_still(RgbaKey::new(1, w, h, bin, &params, map), &mono, map);
+                    } else {
+                        viewer.update_rgba(&mono, w, h, bin, &params, map);
+                    }
+                    std::hint::black_box(viewer.image.pixels());
+                    if i > 0 {
+                        times.push(start.elapsed());
+                    }
+                }
+                times.sort();
+                println!(
+                    "26 MP float asinh bin {bin} cached={cached} median {:?}",
+                    times[4]
+                );
+            }
+        }
     }
 
     /// Timing of the recolor paths at a 26 Mpix (SC571CC) frame. Ignored by

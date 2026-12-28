@@ -24,10 +24,8 @@ impl Palette {
             toolbar_border: egui::Color32::from_rgb(229, 231, 235),
             statusbar_fill: egui::Color32::from_rgb(237, 238, 242),
             statusbar_border: egui::Color32::from_rgb(218, 220, 224),
-            section_header_fill: egui::Color32::from_rgb(232, 234, 246),
             section_header_text: egui::Color32::from_rgb(75, 70, 110),
             section_border: egui::Color32::from_rgb(229, 231, 235),
-            section_body_fill: egui::Color32::WHITE,
 
             // Tab bar lives in the light family — no charcoal island
             tab_bar: egui::Color32::from_rgb(237, 238, 242),
@@ -36,17 +34,22 @@ impl Palette {
             tab_active_text: egui::Color32::from_rgb(17, 24, 39),    // gray-900
             tab_inactive_text: egui::Color32::from_rgb(107, 114, 128), // gray-500
 
+            range_min: egui::Color32::from_rgb(240, 100, 100),
+            range_max: egui::Color32::from_rgb(96, 165, 250),
+            preview_tint: egui::Color32::WHITE,
             plot_line: egui::Color32::from_rgb(79, 70, 229),
             plot_bg: egui::Color32::from_rgb(249, 250, 251),
 
             status_ok: egui::Color32::from_rgb(34, 197, 94),
             status_warn: egui::Color32::from_rgb(217, 119, 6),
             status_err: egui::Color32::from_rgb(220, 38, 38),
-            overlay_dim: egui::Color32::from_rgb(0, 200, 255),
-            overlay_bright: egui::Color32::from_rgb(255, 255, 0),
-            overlay_matched: egui::Color32::from_rgb(50, 255, 50),
-            overlay_catalog: egui::Color32::from_rgb(50, 205, 50),
-            overlay_label: egui::Color32::from_rgb(255, 255, 0),
+            overlay_prediction: egui::Color32::from_rgb(180, 154, 248),
+            overlay_faint: egui::Color32::from_rgb(130, 149, 170),
+            overlay_dim: egui::Color32::from_rgb(86, 200, 232),
+            overlay_bright: egui::Color32::from_rgb(255, 180, 84),
+            overlay_matched: egui::Color32::from_rgb(97, 217, 163),
+            overlay_catalog: egui::Color32::from_rgb(84, 166, 166),
+            overlay_label: egui::Color32::from_rgb(240, 245, 250),
             roi_outline: egui::Color32::from_rgba_unmultiplied(255, 255, 0, 128),
 
             image_bg: egui::Color32::from_rgb(240, 240, 240),

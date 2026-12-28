@@ -14,7 +14,7 @@ pub fn combo_box<T: PartialEq + Copy>(
     let labels: Vec<&str> = options.iter().map(|(_, l)| *l).collect();
     let popup_id = ui.make_persistent_id(id);
     let mut inner = |ui: &mut egui::Ui| {
-        let (response, pick) = combo_core(ui, popup_id, selected, &labels, pal);
+        let (response, pick) = combo_core(ui, popup_id, selected, &labels, pal, false);
         if let Some(i) = pick {
             *current = options[i].0;
         }
@@ -43,7 +43,38 @@ pub fn combo_box_dyn(
     pal: &Palette,
 ) -> Option<usize> {
     let popup_id = ui.make_persistent_id(id);
-    combo_core(ui, popup_id, selected, labels, pal).1
+    combo_core(ui, popup_id, selected, labels, pal, false).1
+}
+
+use crate::colormaps::ColormapKind;
+
+pub fn colormap_combo(ui: &mut egui::Ui, current: &mut ColormapKind, pal: &Palette) -> egui::Response {
+    let maps = ColormapKind::ALL;
+    let labels: Vec<_> = maps.iter().map(ColormapKind::name).collect();
+    let selected = maps.iter().position(|kind| kind == current);
+    let (response, pick) = combo_core(ui, ui.make_persistent_id("colormap"), selected, &labels, pal, true);
+    if let Some(i) = pick {
+        *current = maps[i];
+    }
+    response
+}
+
+fn preview(painter: &egui::Painter, i: usize, right: f32, y: f32, tint: egui::Color32) {
+    static LUTS: std::sync::OnceLock<Vec<[[u8; 3]; 256]>> = std::sync::OnceLock::new();
+    let maps = LUTS.get_or_init(|| ColormapKind::ALL.iter().map(ColormapKind::build_lut).collect());
+    let mut mesh = egui::Mesh::default();
+    for x in 0..48 {
+        let [r,g,b] = maps[i][x * 255 / 47];
+        let pos = egui::pos2(right - 48.0 + x as f32, y - 5.0);
+        let color = if tint == egui::Color32::WHITE {
+            egui::Color32::from_rgb(r, g, b)
+        } else {
+            // Night mode keeps the preview's luminance in the red band.
+            tint.gamma_multiply((0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0)
+        };
+        mesh.add_colored_rect(egui::Rect::from_min_size(pos, egui::vec2(1.0, 10.0)), color);
+    }
+    painter.add(mesh);
 }
 
 fn combo_core(
@@ -52,12 +83,13 @@ fn combo_core(
     selected: Option<usize>,
     labels: &[&str],
     pal: &Palette,
+    previews: bool,
 ) -> (egui::Response, Option<usize>) {
     let mut picked = None;
     let current_label = selected.and_then(|i| labels.get(i).copied()).unwrap_or("—");
     let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
 
-    let desired_width = ui.available_width().clamp(80.0, 160.0);
+    let desired_width = if previews { 168.0 } else { ui.available_width().clamp(80.0, 168.0) };
     let height = CONTROL_H;
 
     let border_color = if is_open { pal.combo_border_open } else { pal.combo_border };
@@ -80,12 +112,12 @@ fn combo_core(
     let painter = ui.painter();
     painter.rect(
         rect,
-        egui::CornerRadius::same(6),
+        egui::CornerRadius::same(4),
         bg,
         egui::Stroke::new(1.0, border_color),
         egui::StrokeKind::Inside,
     );
-    focus_ring(painter, &response, rect, egui::CornerRadius::same(6), pal);
+    focus_ring(painter, &response, rect, egui::CornerRadius::same(4), pal);
 
     let text_rect = rect.shrink2(egui::vec2(10.0, 0.0));
     painter.text(
@@ -95,6 +127,12 @@ fn combo_core(
         egui::FontId::proportional(13.0),
         if enabled { pal.combo_text } else { pal.text_secondary },
     );
+
+    if previews {
+        if let Some(i) = selected {
+            preview(painter, i, rect.right() - 28.0, rect.center().y, pal.preview_tint);
+        }
+    }
 
     // Chevron
     let arrow_x = rect.max.x - 14.0;
@@ -121,7 +159,7 @@ fn combo_core(
     let popup_frame = egui::Frame::new()
         .fill(pal.combo_popup_bg)
         .stroke(egui::Stroke::new(1.0, pal.combo_popup_border))
-        .corner_radius(egui::CornerRadius::same(6))
+        .corner_radius(egui::CornerRadius::same(4))
         .shadow(egui::Shadow {
             offset: [0, 2],
             blur: 8,
@@ -170,6 +208,9 @@ fn combo_core(
                     text_color,
                 );
 
+                if previews {
+                    preview(ui.painter(), i, item_rect.right() - 10.0, item_rect.center().y, pal.preview_tint);
+                }
                 if resp.clicked() {
                     picked = Some(i);
                     // `CloseOnClick` (the default) closes the popup for us.

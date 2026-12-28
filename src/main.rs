@@ -13,17 +13,27 @@ mod focus;
 mod autofocus;
 #[cfg(has_focuser)]
 mod focuser;
+mod help;
 mod histogram;
 mod imageview;
+#[cfg(feature = "starsolve")]
 mod overlays;
 mod pixels;
 mod sources;
+#[cfg(feature = "starsolve")]
+mod solver;
 #[cfg(feature = "starsolve")]
 mod starmatch;
 mod wcs;
 mod widgets;
 
 mod camera;
+mod frame;
+mod recording;
+#[cfg(all(test, feature = "focus", has_focuser))]
+mod session_tests;
+#[cfg(test)]
+mod ui_tests;
 
 #[cfg(feature = "gev")]
 mod gige;
@@ -34,76 +44,21 @@ use eframe::egui;
 #[cfg(any(feature = "svbony", feature = "toupcam"))]
 use image::DynamicImage;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
 
+use camera::CaptureState;
+use frame::{FrameData, FrameSender};
 use colormaps::{Colormap, ColormapKind};
 use histogram::compute_histogram_and_stats;
 use imageview::{DisplayParams, ImageViewer};
 use pixels::Pixels;
 use sources::CameraSource;
+#[cfg(feature = "starsolve")]
+use solver::{sanitize_centroid_config, spawn_solve_worker, SolveJob, SolveOutput};
 
 // ── Data types ──────────────────────────────────────────────────────────────
-
-struct FrameData {
-    /// Shared so the plate-solve worker and the recorder can hold the pixels
-    /// without copying them — at full sensor resolution this buffer is ~100 MB.
-    /// Mutate via `Arc::make_mut`, which is free while the frame is still
-    /// uniquely owned (i.e. before it is handed to either).
-    mono: Pixels,
-    width: u32,
-    height: u32,
-    hist: histogram::Histogram,
-    /// Per-channel R/G/B histograms of the raw CFA mosaic, present only for
-    /// color sensors streaming RAW with the pattern intact. Binned identically
-    /// to `hist` so the curves overlay directly.
-    channel_hists: Option<[histogram::Histogram; 3]>,
-    /// Bayer pattern name ("RGGB", …) when the pixel data itself still carries
-    /// an intact mosaic — i.e. a color sensor with no hardware or superpixel
-    /// binning applied. Recorded as the FITS BAYERPAT keyword so calibration
-    /// software can auto-demosaic.
-    cfa: Option<&'static str>,
-    mean: f32,
-    stddev: f32,
-    bit_depth: u8,
-}
-
-impl FrameData {
-    /// Build a frame from raw mono `f32` pixels, computing the histogram and
-    /// stats. Used by float sources (float FITS, computed luma) and by anything
-    /// that has been background-subtracted.
-    #[cfg(any(feature = "svbony", feature = "toupcam"))] // RGB→luma frames from the USB SDKs
-    fn new(mono: Vec<f32>, width: u32, height: u32, bit_depth: u8) -> Self {
-        let range_max = ((1u64 << bit_depth) - 1) as f32;
-        // Single fused pass over the pixels for histogram + mean + stddev; the
-        // range is fixed (0..bit-depth max), not data-derived.
-        let (hist, mean, stddev) = compute_histogram_and_stats(&mono, histogram::NUM_BINS, 0.0, range_max);
-        FrameData { mono: Pixels::F32(Arc::new(mono)), width, height, hist, channel_hists: None, cfa: None, mean, stddev, bit_depth }
-    }
-
-    /// Build a frame from native `u16` pixels — integer camera sources (GigE /
-    /// INDI) stay `u16` through histogram, stats and colormap with no widening
-    /// copy. The stats run directly on the `u16` slice and are identical to the
-    /// f32 path (see `histogram::HistPixel`).
-    #[allow(dead_code)] // only feature-gated integer sources build u16 frames
-    fn new_u16(mono: Vec<u16>, width: u32, height: u32, bit_depth: u8) -> Self {
-        let range_max = ((1u64 << bit_depth) - 1) as f32;
-        let (hist, mean, stddev) = compute_histogram_and_stats(&mono, histogram::NUM_BINS, 0.0, range_max);
-        FrameData { mono: Pixels::U16(Arc::new(mono)), width, height, hist, channel_hists: None, cfa: None, mean, stddev, bit_depth }
-    }
-
-    /// Build a frame around an already-shared pixel buffer. FITS playback hands
-    /// out the same `Arc` every loop, so a frame costs one stats pass and no copy.
-    fn from_pixels(mono: Pixels, width: u32, height: u32, bit_depth: u8) -> Self {
-        let range_max = ((1u64 << bit_depth) - 1) as f32;
-        let (hist, mean, stddev) = match &mono {
-            Pixels::U16(v) => compute_histogram_and_stats(v.as_slice(), histogram::NUM_BINS, 0.0, range_max),
-            Pixels::F32(v) => compute_histogram_and_stats(v.as_slice(), histogram::NUM_BINS, 0.0, range_max),
-        };
-        FrameData { mono, width, height, hist, channel_hists: None, cfa: None, mean, stddev, bit_depth }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScaleMode { Full, Auto, ZScale, Manual }
@@ -147,55 +102,18 @@ struct ZoomKey {
     colormap: ColormapKind,
 }
 
-/// Transport state shared with the FITS playback thread: the UI pauses,
-/// seeks and steps through it; the thread reports the frame it last sent.
+/// Pause and seek requests from the UI to the FITS playback thread.
 struct FitsPlayback {
     paused: AtomicBool,
     /// Frame index to jump to, or -1. Honoured even while paused, so the
     /// scrubber and single-stepping work on a held frame.
     seek: AtomicI64,
-    /// Index of the frame most recently sent to the display.
-    pos: AtomicUsize,
 }
 
 impl FitsPlayback {
     fn new() -> Self {
-        Self { paused: AtomicBool::new(false), seek: AtomicI64::new(-1), pos: AtomicUsize::new(0) }
+        Self { paused: AtomicBool::new(false), seek: AtomicI64::new(-1) }
     }
-}
-
-enum CaptureState {
-    Fits { _stop_tx: Sender<()> },
-    #[cfg(feature = "svbony")]
-    SVBony {
-        handle: camera::svbony::CameraHandle,
-        control_values: Vec<(svbony::ControlType, i64, bool)>,
-    },
-    #[cfg(feature = "gev")]
-    Gev {
-        handle: camera::gev::GevHandle,
-        controls: Vec<camera::gev::GevControl>,
-    },
-    #[cfg(feature = "toupcam")]
-    Toupcam {
-        // Boxed: the handle (device info, full model description) and the
-        // control mirror are much larger than the other variants.
-        handle: Box<camera::toupcam::ToupHandle>,
-        controls: Box<camera::toupcam::ToupControls>,
-    },
-    #[cfg(feature = "indi")]
-    Indi {
-        handle: camera::indi::IndiHandle,
-        /// Latest property snapshot from the reader thread.
-        props: Vec<camera::indi::IndiProperty>,
-        /// Selected INDI device (a server can host several drivers).
-        device: String,
-        /// Exposure used by the Single/Live capture buttons, in seconds.
-        exposure_s: f64,
-        /// Whether the live re-trigger loop is on.
-        live: bool,
-    },
-    Stopped,
 }
 
 #[cfg(feature = "starsolve")]
@@ -211,6 +129,10 @@ struct SavedConfig {
     snr_threshold: f32,
     #[serde(default = "default_psf_sigma")]
     psf_sigma: f32,
+    #[serde(default)]
+    fit_psf: bool,
+    #[serde(default)]
+    gain_e_per_adu: Option<f64>,
     #[serde(default = "default_max_pixels")]
     max_pixels: usize,
     #[serde(default)]
@@ -345,36 +267,6 @@ impl UiConfig {
     }
 }
 
-// ── Recording ───────────────────────────────────────────────────────────────
-
-enum RecordMsg {
-    Frame {
-        /// Shared with the live frame rather than copied; see [`FrameData::mono`].
-        /// Carries the frame's native type so an integer frame writes as
-        /// unsigned-16 with no f32 detour.
-        mono: Pixels,
-        width: u32,
-        height: u32,
-        date_obs: String,
-        exptime_s: f64,
-        /// Bayer pattern of the pixel data, when it carries an intact mosaic.
-        cfa: Option<&'static str>,
-        /// Camera gain setting, in the camera's native units.
-        gain: Option<f64>,
-        /// Black level / bias offset setting, ADU.
-        offset: Option<f64>,
-        /// Sensor temperature, °C.
-        ccd_temp: Option<f64>,
-        /// Sky mapping from the last plate solve, when one is locked.
-        wcs: Option<wcs::WcsKeys>,
-        /// Sensor ADC depth, written as BITDEPTH so playback scales the
-        /// file the way the live view did.
-        bit_depth: u8,
-        /// Cooler setpoint, °C (only when the cooler is on).
-        set_temp: Option<f64>,
-    },
-    Stop,
-}
 
 // ── Log ─────────────────────────────────────────────────────────────────────
 
@@ -452,7 +344,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogTabLayer {
 type FitsLoadResult = Result<(std::path::PathBuf, fits_source::FitsSource), String>;
 
 struct ViewerApp {
-    frame_tx: Sender<FrameData>,
+    help_page: Option<help::Page>,
+    frame_tx: FrameSender,
     frame_rx: Receiver<FrameData>,
     current_frame: Option<FrameData>,
     /// Return path to the active GigE session's decode-buffer pool. When the UI
@@ -468,7 +361,6 @@ struct ViewerApp {
     scale_mode: ScaleMode,
     image_viewer: ImageViewer,
     zoom_texture: Option<egui::TextureHandle>,
-    zoom_rgba: Vec<u8>,
     /// Key the current zoom texture was computed from; an unchanged key skips
     /// the per-repaint ROI recolor + upload.
     zoom_key: Option<ZoomKey>,
@@ -489,17 +381,23 @@ struct ViewerApp {
     hist_x_range: HistXRange,
 
     // Overlay system
-    overlay_items: Vec<overlays::OverlayItem>,
-    /// True while the hide-overlays key is held.
+    #[cfg(feature = "starsolve")]
+    overlays: overlays::Layer,
     overlays_hidden: bool,
     #[cfg(feature = "starsolve")]
-    show_centroids: bool,
+    fits_solve_key: Option<solver::FitsKey>,
     #[cfg(feature = "starsolve")]
-    show_matched_stars: bool,
+    fits_analysis: solver::FitsAnalysis,
+    /// Next FITS image awaiting its matching overlay, never a camera frame.
     #[cfg(feature = "starsolve")]
-    show_star_names: bool,
+    staged_fits: Option<FrameData>,
+    #[cfg(feature = "starsolve")]
+    has_source_frame: bool,
     #[cfg(feature = "starsolve")]
     centroid_config: tetra3::CentroidExtractionConfig,
+    /// Keep the entered value when gain weighting is temporarily disabled.
+    #[cfg(feature = "starsolve")]
+    inactive_solver_gain: f64,
     /// Master switch for the whole plate-solve pipeline. Off: frames are not
     /// sent to the worker at all — no centroid extraction, no solving, no
     /// overlays — so the per-frame CPU cost disappears entirely.
@@ -538,13 +436,11 @@ struct ViewerApp {
     /// Whether the worker is mid-job; new frames are skipped rather than queued.
     #[cfg(feature = "starsolve")]
     solve_busy: bool,
-    /// Centroids from the worker's last completed frame — the source for the
-    /// overlay and the index space `matched_centroid_indices` refers to.
     #[cfg(feature = "starsolve")]
-    last_centroids: Vec<tetra3::Centroid>,
+    solve_generation: u64,
     #[cfg(feature = "starsolve")]
     last_solve: Option<tetra3::SolveResult>,
-    /// Catalog identification of every centroid in `last_centroids`, from the
+    /// Catalog identification of every centroid in the overlay, from the
     /// same frame's solve; `None` when that frame did not solve.
     #[cfg(feature = "starsolve")]
     last_field_match: Option<starmatch::FieldMatch>,
@@ -571,9 +467,6 @@ struct ViewerApp {
     /// Measure only stars inside the zoom ROI (when one is drawn).
     #[cfg(feature = "focus")]
     focus_use_roi: bool,
-    /// Draw each measured star's HFR next to it on the image.
-    #[cfg(feature = "focus")]
-    focus_show_labels: bool,
     #[cfg(feature = "focus")]
     focus_plot: FocusPlot,
 
@@ -596,15 +489,10 @@ struct ViewerApp {
     gev_rate_prev: (u64, Instant),
 
     camera_source: CameraSource,
+    recent_source: Option<CameraSource>,
     capture_state: CaptureState,
     capture_running: bool,
-    recording: bool,
-    rec_tx: Option<Sender<RecordMsg>>,
-    /// Recording writer thread; joined on stop/exit so the file is always
-    /// fully flushed before the process can go away.
-    rec_join: Option<thread::JoinHandle<()>>,
-    rec_filename: String,
-    rec_frame_count: u32,
+    recording: Option<recording::Recording>,
 
     fits_fps: Arc<AtomicU32>,
     fits_playback: Arc<FitsPlayback>,
@@ -627,6 +515,7 @@ struct ViewerApp {
     /// Everything past this index that is a warning or error is "unread".
     log_seen: usize,
     log_rx: Receiver<LogEntry>,
+    #[cfg_attr(not(any(has_focuser, feature = "svbony", feature = "indi", feature = "gev")), allow(dead_code))]
     log_tx: Sender<LogEntry>,
 
     /// The focuser, if one is connected: an EAF on its own USB cable, or the
@@ -654,7 +543,7 @@ struct ViewerApp {
     // Background subtraction
     bg_subtract_enabled: bool,
     bg_percentile: f32,
-    bg_image: Option<Vec<f32>>,
+    bg_image: Option<Arc<Vec<f32>>>,
     /// Percentile `bg_image` was computed at; a mismatch with `bg_percentile`
     /// means a recompute is owed.
     bg_computed_pct: Option<f32>,
@@ -667,12 +556,8 @@ struct ViewerApp {
 
     // Async file dialog result
     pending_fits_path: Option<Receiver<Option<std::path::PathBuf>>>,
-    // Async FITS loading result (path, source, optional background)
+    // Async FITS loading result (path, source)
     pending_fits_load: Option<Receiver<FitsLoadResult>>,
-    /// Bumped whenever the source changes, so a superseded FITS load's
-    /// first-frame preview never reaches the screen.
-    fits_load_gen: Arc<AtomicU64>,
-
     /// Every discovered device across all backends, in registry order — the
     /// unified list behind the Source menu, `source_label`, and `open_source`.
     discovered: Vec<sources::DiscoveredSource>,
@@ -786,10 +671,30 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn install_style(ctx: &egui::Context) {
+    install_fonts(ctx);
+    let mut style = (*ctx.global_style()).clone();
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::new(13.0, egui::FontFamily::Proportional));
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::new(15.5, strong_family()));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::new(13.0, egui::FontFamily::Proportional));
+    style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::new(12.5, egui::FontFamily::Monospace));
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::new(11.0, egui::FontFamily::Proportional));
+
+    style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.slider_width = 140.0;
+    style.spacing.icon_width = 16.0;
+    style.spacing.icon_spacing = 6.0;
+    style.spacing.combo_width = 110.0;
+
+    // Theme colors are applied each frame by apply_theme()
+    ctx.set_global_style(style);
+}
+
 impl ViewerApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Load system UI + monospace fonts (with a real semibold for emphasis).
-        install_fonts(&cc.egui_ctx);
+        install_style(&cc.egui_ctx);
 
         // A terminal Ctrl-C (or SIGTERM from a supervisor) becomes a normal
         // window close, so `on_exit` runs: recording flushed, camera stopped
@@ -808,62 +713,53 @@ impl ViewerApp {
             }
         }
 
-        // Theme
-        let mut style = (*cc.egui_ctx.global_style()).clone();
-        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::new(13.0, egui::FontFamily::Proportional));
-        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::new(15.5, strong_family()));
-        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::new(13.0, egui::FontFamily::Proportional));
-        style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::new(12.5, egui::FontFamily::Monospace));
-        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::new(11.0, egui::FontFamily::Proportional));
+        let mut app = Self::idle(cc.egui_ctx.clone());
+        app.discovered = sources::discover(false);
+        app.start_network_discovery();
+        #[cfg(feature = "starsolve")]
+        app.load_config();
+        let ui_cfg = UiConfig::load();
+        app.apply_ui_config(&ui_cfg);
 
-        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        style.spacing.slider_width = 140.0;
-        style.spacing.icon_width = 16.0;
-        style.spacing.icon_spacing = 6.0;
-        style.spacing.combo_width = 110.0;
+        // A focuser is its own device: reopen it if it was open last time.
+        // The scan runs on its own thread; the connect follows when it lands.
+        #[cfg(feature = "eaf")]
+        {
+            app.eaf_autoconnect = ui_cfg.eaf_connect == Some(true);
+            app.refresh_eaf_devices();
+        }
 
-        // Theme colors are applied each frame by apply_theme()
-        cc.egui_ctx.set_global_style(style);
-
-        // Producers send into a pump thread that forwards to the UI channel
-        // and wakes egui, so a frame repaints the moment it lands instead of
-        // waiting on a polled tick.
-        let (frame_tx, pump_rx) = bounded::<FrameData>(2);
-        let (pump_tx, frame_rx) = bounded::<FrameData>(2);
-        let pump_ctx = cc.egui_ctx.clone();
-        let pump_drops = Arc::new(AtomicU64::new(0));
-        let pump_drops_thread = Arc::clone(&pump_drops);
-        thread::spawn(move || {
-            // Coalesce repaint requests to ~display rate: at 100+ fps a repaint
-            // per frame renders far more often than the screen refreshes and
-            // wastes CPU/GPU. We still repaint within one 16 ms window of a
-            // frame landing (the drain keeps only the latest), so the newest
-            // frame is on screen with imperceptible latency.
-            const REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
-            let mut last_repaint = Instant::now() - REPAINT_INTERVAL;
-            while let Ok(frame) = pump_rx.recv() {
-                // Same drop-when-full semantics producers had sending directly.
-                if pump_tx.try_send(frame).is_err() {
-                    pump_drops_thread.fetch_add(1, Ordering::Relaxed);
-                }
-                let since = last_repaint.elapsed();
-                if since >= REPAINT_INTERVAL {
-                    pump_ctx.request_repaint();
-                    last_repaint = Instant::now();
-                } else {
-                    // Guarantee a repaint by the end of the current window.
-                    pump_ctx.request_repaint_after(REPAINT_INTERVAL - since);
+        // Startup source precedence: an explicit CLI descriptor (or bare FITS
+        // path) wins; otherwise reconnect to the last source used; otherwise
+        // stay idle and let the user pick from the Source menu.
+        if let Some(arg) = std::env::args().nth(1) {
+            match CameraSource::parse_descriptor(&arg) {
+                Ok(src) => app.open_source(src),
+                Err(e) => app.add_log(LogEntry::error(format!("Command-line source: {}", e))),
+            }
+        } else if let Ok(desc) = std::fs::read_to_string(Self::last_source_path()) {
+            let desc = desc.trim();
+            if !desc.is_empty() {
+                match CameraSource::parse_descriptor(desc) {
+                    Ok(src) => {
+                        app.recent_source = Some(src.clone());
+                        app.add_log(LogEntry::info(format!("Reconnecting to last source: {}", desc)));
+                        app.open_source(src);
+                    }
+                    Err(e) => app.add_log(LogEntry::error(format!("Remembered source: {}", e))),
                 }
             }
-        });
+        }
+
+        app
+    }
+
+    /// Construct without enumerating hardware or reconnecting to a source.
+    fn idle(ctx: egui::Context) -> Self {
+        let (frame_tx, frame_rx, pump_drops) = FrameSender::channel(ctx.clone());
         let (log_tx, log_rx) = bounded(64);
 
         let log = vec![LogEntry::info("Viewer started".to_string())];
-
-        // USB backends answer in milliseconds; the network ones are left to
-        // `refresh_sources`' worker so they don't hold the window closed.
-        let discovered = sources::discover(false);
 
         // Each addressed backend's connect field starts at its registry
         // default ("localhost" for INDI, empty for GigE).
@@ -891,10 +787,10 @@ impl ViewerApp {
         let ui_theme = widgets::UiTheme::Dark;
 
         #[cfg(feature = "starsolve")]
-        let (solve_tx, solve_rx) = spawn_solve_worker();
+        let (solve_tx, solve_rx) = spawn_solve_worker(ctx);
 
-        #[allow(unused_mut)]
-        let mut app = Self {
+        Self {
+            help_page: None,
             frame_tx, frame_rx,
             current_frame: None,
             #[cfg(feature = "gev")]
@@ -904,7 +800,6 @@ impl ViewerApp {
             scale_mode: ScaleMode::Auto,
             image_viewer: ImageViewer::new(),
             zoom_texture: None,
-            zoom_rgba: Vec::new(),
             zoom_key: None,
             frame_serial: 0,
             ui_theme,
@@ -914,16 +809,21 @@ impl ViewerApp {
             hist_log_y: false,
             hist_rgb: true,
             hist_x_range: HistXRange::Data,
-            overlay_items: Vec::new(),
+            #[cfg(feature = "starsolve")]
+            overlays: overlays::Layer::default(),
             overlays_hidden: false,
             #[cfg(feature = "starsolve")]
-            show_centroids: false,
+            fits_solve_key: None,
             #[cfg(feature = "starsolve")]
-            show_matched_stars: true,
+            fits_analysis: Default::default(),
             #[cfg(feature = "starsolve")]
-            show_star_names: true,
+            staged_fits: None,
+            #[cfg(feature = "starsolve")]
+            has_source_frame: false,
             #[cfg(feature = "starsolve")]
             centroid_config: tetra3::CentroidExtractionConfig::default(),
+            #[cfg(feature = "starsolve")]
+            inactive_solver_gain: 1.0,
             #[cfg(feature = "starsolve")]
             #[cfg(feature = "starsolve")]
             solve_enabled: true,
@@ -954,7 +854,7 @@ impl ViewerApp {
             #[cfg(feature = "starsolve")]
             solve_busy: false,
             #[cfg(feature = "starsolve")]
-            last_centroids: Vec::new(),
+            solve_generation: 0,
             #[cfg(feature = "starsolve")]
             last_solve: None,
             #[cfg(feature = "starsolve")]
@@ -970,8 +870,6 @@ impl ViewerApp {
             #[cfg(feature = "focus")]
             focus_use_roi: false,
             #[cfg(feature = "focus")]
-            focus_show_labels: false,
-            #[cfg(feature = "focus")]
             focus_plot: FocusPlot::Hfr,
             #[cfg(feature = "starsolve")]
             camera_model: None,
@@ -985,17 +883,14 @@ impl ViewerApp {
             #[cfg(feature = "gev")]
             gev_rate_prev: (0, Instant::now()),
             camera_source, capture_state, capture_running,
-            recording: false,
-            rec_tx: None,
-            rec_join: None,
-            rec_filename: String::new(),
-            rec_frame_count: 0,
+            recent_source: None,
+            recording: None,
             fits_fps: Arc::new(AtomicU32::new(10)),
             fits_playback: Arc::new(FitsPlayback::new()),
             side_panel_open: true,
             bottom_tab: BottomTab::Histogram,
             bottom_panel_open: true,
-            side_panel_width: 220.0,
+            side_panel_width: 288.0,
             side_panel_settle: 3,
             bottom_panel_height: 300.0,
             window_geometry: None,
@@ -1024,8 +919,7 @@ impl ViewerApp {
             fits_frames: None,
             pending_fits_path: None,
             pending_fits_load: None,
-            fits_load_gen: Arc::new(AtomicU64::new(0)),
-            discovered,
+            discovered: Vec::new(),
             pending_network_discovery: None,
             connect_dialog_open: false,
             manual_inputs,
@@ -1034,44 +928,7 @@ impl ViewerApp {
             #[cfg(feature = "indi")]
             indi_filter: String::new(),
             camera_error: None,
-        };
-
-        app.start_network_discovery();
-        #[cfg(feature = "starsolve")]
-        app.load_config();
-        let ui_cfg = UiConfig::load();
-        app.apply_ui_config(&ui_cfg);
-
-        // A focuser is its own device: reopen it if it was open last time.
-        // The scan runs on its own thread; the connect follows when it lands.
-        #[cfg(feature = "eaf")]
-        {
-            app.eaf_autoconnect = ui_cfg.eaf_connect == Some(true);
-            app.refresh_eaf_devices();
         }
-
-        // Startup source precedence: an explicit CLI descriptor (or bare FITS
-        // path) wins; otherwise reconnect to the last source used; otherwise
-        // stay idle and let the user pick from the Source menu.
-        if let Some(arg) = std::env::args().nth(1) {
-            match CameraSource::parse_descriptor(&arg) {
-                Ok(src) => app.open_source(src),
-                Err(e) => app.add_log(LogEntry::error(format!("Command-line source: {}", e))),
-            }
-        } else if let Ok(desc) = std::fs::read_to_string(Self::last_source_path()) {
-            let desc = desc.trim();
-            if !desc.is_empty() {
-                match CameraSource::parse_descriptor(desc) {
-                    Ok(src) => {
-                        app.add_log(LogEntry::info(format!("Reconnecting to last source: {}", desc)));
-                        app.open_source(src);
-                    }
-                    Err(e) => app.add_log(LogEntry::error(format!("Remembered source: {}", e))),
-                }
-            }
-        }
-
-        app
     }
 
     /// Restore remembered display and layout settings. Window geometry is
@@ -1173,6 +1030,8 @@ impl ViewerApp {
             fov_estimate_deg: self.fov_estimate_deg,
             snr_threshold: self.centroid_config.sigma_threshold,
             psf_sigma: self.centroid_config.psf_sigma,
+            fit_psf: self.centroid_config.fit_psf,
+            gain_e_per_adu: self.centroid_config.gain_e_per_adu,
             max_pixels: self.centroid_config.max_pixels,
             max_centroids: self.centroid_config.max_centroids,
             bg_block_size: self.centroid_config.bg_block_size,
@@ -1220,6 +1079,8 @@ impl ViewerApp {
                 }
                 self.centroid_config.sigma_threshold = cfg.snr_threshold;
                 self.centroid_config.psf_sigma = cfg.psf_sigma;
+                self.centroid_config.fit_psf = cfg.fit_psf;
+                self.centroid_config.gain_e_per_adu = cfg.gain_e_per_adu;
                 self.centroid_config.max_pixels = cfg.max_pixels;
                 self.centroid_config.max_centroids = cfg.max_centroids;
                 self.centroid_config.bg_block_size = cfg.bg_block_size;
@@ -1231,7 +1092,11 @@ impl ViewerApp {
                 self.solve_enabled = cfg.solve_enabled;
 
                 if !cfg.solver_db_path.is_empty() && std::path::Path::new(&cfg.solver_db_path).exists() {
-                    self.load_solver_db(std::path::Path::new(&cfg.solver_db_path), true);
+                    // Preserve the saved database if the window closes while
+                    // the background loader is still reading a large file.
+                    let path = std::path::PathBuf::from(cfg.solver_db_path);
+                    self.solver_db_path = Some(path.clone());
+                    self.load_solver_db(&path, true);
                 }
 
                 if !cfg.camera_model_path.is_empty() && std::path::Path::new(&cfg.camera_model_path).exists() {
@@ -1482,7 +1347,11 @@ impl ViewerApp {
 
     /// Human-readable label for the current image source.
     fn source_label(&self) -> String {
-        match &self.camera_source {
+        self.label_for(&self.camera_source)
+    }
+
+    fn label_for(&self, source: &CameraSource) -> String {
+        match source {
             CameraSource::None => "No source".to_string(),
             CameraSource::FitsFile(path) => {
                 format!("FITS: {}", path.file_name().unwrap_or_default().to_string_lossy())
@@ -1521,7 +1390,7 @@ impl ViewerApp {
         let pal = self.pal();
         let mut style = (*ctx.global_style()).clone();
 
-        let r = egui::CornerRadius::same(6);
+        let r = egui::CornerRadius::same(4);
         style.visuals.dark_mode = self.ui_theme.is_dark();
         style.visuals.widgets.noninteractive.corner_radius = r;
         style.visuals.widgets.inactive.corner_radius = r;
@@ -1565,291 +1434,6 @@ impl ViewerApp {
         ctx.set_global_style(style);
     }
 
-    /// Absolute, writable directory for recordings. Using an absolute path under
-    /// the user's Documents folder (with fallbacks) matters for bundled apps:
-    /// a double-clicked macOS `.app` runs with the working directory set to `/`,
-    /// so a relative `data/` path is not creatable and recording silently fails.
-    fn recordings_dir() -> std::path::PathBuf {
-        dirs::document_dir()
-            .or_else(dirs::data_dir)
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("AstroViewer")
-    }
-
-    fn start_recording(&mut self) {
-        // Create recordings directory (absolute path — see recordings_dir docs)
-        let data_dir = Self::recordings_dir();
-        if let Err(e) = std::fs::create_dir_all(&data_dir) {
-            self.add_log(LogEntry::error(format!(
-                "Failed to create recordings dir {}: {}", data_dir.display(), e
-            )));
-            return;
-        }
-
-        let filename = format!("astroviewer-{}.fits", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        let filepath = data_dir.join(&filename);
-
-        let (tx, rx) = bounded::<RecordMsg>(16);
-        let log_tx = self.log_tx.clone();
-        let full_path = filepath.display().to_string();
-        let fname = full_path.clone();
-        // Camera name for INSTRUME; file playback isn't an instrument.
-        let instrume = match &self.camera_source {
-            CameraSource::None | CameraSource::FitsFile(_) => None,
-            #[allow(unreachable_patterns)]
-            _ => Some(self.source_label()),
-        };
-
-        let join = thread::spawn(move || {
-            use fitskit::{FitsFile, Hdu, ImageData, PixelData, HeaderValue};
-            use std::io::Write;
-
-            // Stream each HDU to disk as its frame arrives (a FITS file is a
-            // plain concatenation of HDUs). This keeps memory flat regardless
-            // of recording length and means the data is on disk continuously —
-            // the old accumulate-then-write design held gigabytes in RAM and
-            // wrote them only at Stop, so quitting during that final write
-            // truncated the file.
-            let file = match std::fs::File::create(&filepath) {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = log_tx.send(LogEntry::error(format!("Failed to create {}: {}", fname, e)));
-                    // Drain until Stop so senders don't block on a full channel.
-                    while let Ok(msg) = rx.recv() {
-                        if matches!(msg, RecordMsg::Stop) { break; }
-                    }
-                    return;
-                }
-            };
-            let mut writer = std::io::BufWriter::new(file);
-
-            let mut primary = FitsFile::with_empty_primary();
-            primary.primary_mut().header.set("OBJECT", HeaderValue::String("Recording".into()), None);
-            if let Some(name) = instrume {
-                primary.primary_mut().header.set("INSTRUME", HeaderValue::String(name), Some("camera"));
-            }
-            // After the first error, keep draining frames (so the UI thread's
-            // sends don't back up) but stop writing; the error is reported at
-            // Stop.
-            let mut write_err: Option<String> =
-                primary.primary().write_to(&mut writer).err().map(|e| e.to_string());
-            let mut frame_count: u32 = 0;
-
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    RecordMsg::Frame { mono, width, height, date_obs, exptime_s, cfa, gain, offset, ccd_temp, set_temp, wcs, bit_depth } => {
-                        if write_err.is_some() {
-                            continue;
-                        }
-                        // Store as unsigned 16-bit via BZERO=32768. A U16 frame
-                        // converts straight from its native buffer (bit-for-bit
-                        // identical to the old f32 path for integer sources); an
-                        // F32 frame (float FITS / background-subtracted) keeps
-                        // the clamp(0,65535) semantics.
-                        let pixels_i16: Vec<i16> = match &mono {
-                            Pixels::U16(v) => v.iter().map(|&px| (px as i32 - 32768) as i16).collect(),
-                            Pixels::F32(v) => v.iter().map(|&val| {
-                                let clamped = val.clamp(0.0, 65535.0) as u16;
-                                (clamped as i32 - 32768) as i16
-                            }).collect(),
-                        };
-
-                        let img = ImageData::new(
-                            vec![width as usize, height as usize],
-                            PixelData::I16(pixels_i16),
-                        );
-                        let mut hdu = Hdu::image_extension(img);
-                        hdu.header.set("BZERO", HeaderValue::Float(32768.0), Some("unsigned 16-bit offset"));
-                        hdu.header.set("BSCALE", HeaderValue::Float(1.0), Some("default scaling"));
-                        hdu.header.set("DATE-OBS", HeaderValue::String(date_obs), Some("estimated mid-exposure UTC"));
-                        hdu.header.set("EXPTIME", HeaderValue::Float(exptime_s), Some("exposure time in seconds"));
-                        hdu.header.set("BITDEPTH", HeaderValue::Integer(bit_depth as i64), Some("sensor ADC bit depth"));
-                        // Only written when the pixels still carry an intact
-                        // mosaic (no hardware or superpixel binning) so
-                        // calibration software never demosaics mono data.
-                        if let Some(pat) = cfa {
-                            hdu.header.set("BAYERPAT", HeaderValue::String(pat.into()), Some("CFA order of pixel (0,0)"));
-                            hdu.header.set("XBAYROFF", HeaderValue::Integer(0), Some("CFA X phase offset"));
-                            hdu.header.set("YBAYROFF", HeaderValue::Integer(0), Some("CFA Y phase offset"));
-                        }
-                        if let Some(g) = gain {
-                            hdu.header.set("GAIN", HeaderValue::Float(g), Some("camera gain setting"));
-                        }
-                        if let Some(o) = offset {
-                            hdu.header.set("OFFSET", HeaderValue::Float(o), Some("black level / bias offset (ADU)"));
-                        }
-                        if let Some(t) = ccd_temp {
-                            hdu.header.set("CCD-TEMP", HeaderValue::Float(t), Some("sensor temperature (C)"));
-                        }
-                        if let Some(t) = set_temp {
-                            hdu.header.set("SET-TEMP", HeaderValue::Float(t), Some("cooler setpoint (C)"));
-                        }
-                        if let Some(w) = wcs {
-                            w.write(&mut hdu.header);
-                        }
-                        match hdu.write_to(&mut writer) {
-                            Ok(()) => frame_count += 1,
-                            Err(e) => write_err = Some(e.to_string()),
-                        }
-                    }
-                    RecordMsg::Stop => break,
-                }
-            }
-
-            // Flush the buffered tail and force it to disk before claiming
-            // success — BufWriter's Drop silently ignores flush errors.
-            if write_err.is_none() {
-                let finished = writer
-                    .flush()
-                    .and_then(|()| writer.into_inner().map_err(|e| e.into_error())?.sync_all());
-                if let Err(e) = finished {
-                    write_err = Some(e.to_string());
-                }
-            }
-
-            match write_err {
-                Some(e) => {
-                    let _ = log_tx.send(LogEntry::error(
-                        format!("Failed to write {}: {} ({} frames written)", fname, e, frame_count)
-                    ));
-                }
-                None if frame_count > 0 => {
-                    let _ = log_tx.send(LogEntry::info(
-                        format!("Recording saved: {} ({} frames)", fname, frame_count)
-                    ));
-                }
-                None => {
-                    let _ = std::fs::remove_file(&filepath);
-                    let _ = log_tx.send(LogEntry::info("Recording cancelled (no frames)".to_string()));
-                }
-            }
-        });
-
-        self.rec_join = Some(join);
-        self.rec_tx = Some(tx);
-        self.rec_filename = filename.clone();
-        self.rec_frame_count = 0;
-        self.recording = true;
-        // Tell the GEV capture thread to keep every frame (never skip decode)
-        // while recording.
-        #[cfg(feature = "gev")]
-        if let CaptureState::Gev { ref handle, .. } = self.capture_state {
-            handle.recording.store(true, Ordering::Relaxed);
-        }
-        self.add_log(LogEntry::info(format!("Recording started: {}", full_path)));
-    }
-
-    fn stop_recording(&mut self) {
-        if let Some(tx) = self.rec_tx.take() {
-            let _ = tx.send(RecordMsg::Stop);
-        }
-        // Wait for the writer to drain the queue, flush, and fsync — the
-        // "Recording saved" log line arrives only once the data is on disk,
-        // and quitting right after Stop can no longer truncate the file.
-        if let Some(jh) = self.rec_join.take() {
-            let _ = jh.join();
-        }
-        self.recording = false;
-        // Let the GEV capture thread resume skipping decode on frames the UI
-        // can't keep up with.
-        #[cfg(feature = "gev")]
-        if let CaptureState::Gev { ref handle, .. } = self.capture_state {
-            handle.recording.store(false, Ordering::Relaxed);
-        }
-        self.add_log(LogEntry::info(format!(
-            "Recording stopped: {} ({} frames)", self.rec_filename, self.rec_frame_count
-        )));
-    }
-
-    fn record_frame(&mut self, frame: &FrameData) {
-        if let Some(tx) = &self.rec_tx {
-            // Exposure, gain, and temperatures from the active camera's controls.
-            #[cfg_attr(not(any(feature = "svbony", feature = "gev", feature = "toupcam", feature = "indi")), allow(unused_mut))]
-            let mut exposure_us: f64 = 0.0;
-            #[cfg_attr(not(any(feature = "svbony", feature = "gev", feature = "toupcam")), allow(unused_mut))]
-            let mut gain: Option<f64> = None;
-            #[cfg_attr(not(any(feature = "svbony", feature = "gev", feature = "toupcam")), allow(unused_mut))]
-            let mut offset: Option<f64> = None;
-            #[cfg_attr(not(feature = "toupcam"), allow(unused_mut))]
-            let mut ccd_temp: Option<f64> = None;
-            #[cfg_attr(not(feature = "toupcam"), allow(unused_mut))]
-            let mut set_temp: Option<f64> = None;
-            #[cfg(feature = "svbony")]
-            if let CaptureState::SVBony { ref control_values, .. } = self.capture_state {
-                exposure_us = control_values.iter()
-                    .find(|(ct, _, _)| *ct == svbony::ControlType::Exposure)
-                    .map(|(_, v, _)| *v as f64)
-                    .unwrap_or(0.0);
-                gain = control_values.iter()
-                    .find(|(ct, _, _)| *ct == svbony::ControlType::Gain)
-                    .map(|(_, v, _)| *v as f64);
-                offset = control_values.iter()
-                    .find(|(ct, _, _)| *ct == svbony::ControlType::BlackLevel)
-                    .map(|(_, v, _)| *v as f64);
-            }
-            #[cfg(feature = "gev")]
-            if let CaptureState::Gev { ref controls, .. } = self.capture_state {
-                // GenICam ExposureTime is reported in microseconds.
-                exposure_us = controls.iter()
-                    .find(|c| c.name == "ExposureTime")
-                    .map(|c| c.fvalue)
-                    .unwrap_or(0.0);
-                gain = controls.iter().find(|c| c.name == "Gain").map(|c| c.fvalue);
-                offset = controls.iter().find(|c| c.name == "BlackLevel").map(|c| c.fvalue);
-            }
-            #[cfg(feature = "toupcam")]
-            if let CaptureState::Toupcam { ref controls, .. } = self.capture_state {
-                exposure_us = controls.exposure_us as f64;
-                gain = Some(controls.gain as f64);
-                // The pedestal lives in the probe-gated Advanced table.
-                offset = controls.advanced.iter()
-                    .find(|c| c.opt.0 == toupcam::sys::TOUPCAM_OPTION_BLACKLEVEL)
-                    .map(|c| c.value as f64);
-                ccd_temp = controls.temperature_c.map(|t| t as f64);
-                set_temp = controls.tec_on.then_some(controls.tec_target_c as f64);
-            }
-            #[cfg(feature = "indi")]
-            if let CaptureState::Indi { exposure_s, .. } = self.capture_state {
-                // Use the requested exposure — the driver's CCD_EXPOSURE value
-                // counts down during the exposure, so it isn't the duration.
-                exposure_us = exposure_s * 1_000_000.0;
-            }
-            let exptime_s = exposure_us / 1_000_000.0;
-            // Estimate mid-exposure: now is ~end of readout, so midpoint ≈ now - exposure/2
-            let mid = chrono::Utc::now() - chrono::Duration::microseconds((exposure_us / 2.0) as i64);
-            let date_obs = mid.format("%Y-%m-%dT%H:%M:%S%.3f").to_string();
-
-            // WCS from the most recent lock. It may trail the frame by a
-            // solve job; at live frame rates that is the same pointing.
-            #[cfg(feature = "starsolve")]
-            let wcs = self
-                .last_solve
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .and_then(|sol| wcs::WcsKeys::from_solution(sol, frame.width, frame.height));
-            #[cfg(not(feature = "starsolve"))]
-            let wcs = None;
-            let msg = RecordMsg::Frame {
-                mono: frame.mono.clone(),
-                width: frame.width,
-                height: frame.height,
-                date_obs,
-                exptime_s,
-                cfa: frame.cfa,
-                gain,
-                offset,
-                ccd_temp,
-                set_temp,
-                wcs,
-                bit_depth: frame.bit_depth,
-            };
-            if tx.try_send(msg).is_ok() {
-                self.rec_frame_count += 1;
-            }
-        }
-    }
-
     fn poll_log(&mut self) {
         while let Ok(entry) = self.log_rx.try_recv() {
             self.add_log(entry);
@@ -1863,9 +1447,11 @@ impl ViewerApp {
 
     /// Toolbar Stop. For a GigE session, pause acquisition but keep the
     /// session (control, socket, stream channel) so Play resumes without the
-    /// teardown-and-reconnect that wedges some cameras' stream engines. Every
-    /// other source stops fully.
+    /// teardown-and-reconnect that wedges some cameras' stream engines.
+    /// FITS pauses in place. Other sources stop fully.
     fn pause_or_stop(&mut self) {
+        #[cfg(all(feature = "focus", has_focuser))]
+        self.abort_autofocus();
         #[cfg(feature = "gev")]
         if let CaptureState::Gev { handle, .. } = &self.capture_state {
             let _ = handle.cmd_tx.send(camera::gev::GevCmd::Pause);
@@ -1877,6 +1463,8 @@ impl ViewerApp {
         // A FITS file pauses in place: its frames stay loaded, so Play picks
         // up where it left off and the scrubber keeps working.
         if matches!(self.capture_state, CaptureState::Fits { .. }) {
+            #[cfg(feature = "starsolve")]
+            self.cancel_staged_fits();
             self.fits_playback.paused.store(true, Ordering::Relaxed);
             self.capture_running = false;
             self.frame_times.clear();
@@ -1890,13 +1478,19 @@ impl ViewerApp {
     fn fits_seek(&mut self, index: i64) {
         let n = self.fits_frames.as_ref().map_or(0, |f| f.num_frames()) as i64;
         if n > 0 && matches!(self.capture_state, CaptureState::Fits { .. }) {
+            #[cfg(feature = "starsolve")]
+            self.cancel_staged_fits();
             self.fits_playback.seek.store(index.rem_euclid(n), Ordering::Relaxed);
         }
     }
 
+    fn displayed_fits_index(&self) -> usize {
+        self.current_frame.as_ref().and_then(|frame| frame.fits_index).unwrap_or(0)
+    }
+
     /// Step FITS playback by `delta` frames from the one on screen.
     fn fits_step(&mut self, delta: i64) {
-        let pos = self.fits_playback.pos.load(Ordering::Relaxed) as i64;
+        let pos = self.displayed_fits_index() as i64;
         self.fits_seek(pos + delta);
     }
 
@@ -1933,6 +1527,7 @@ impl ViewerApp {
     /// `(RA, Dec)` in degrees. `None` without a lock on this frame size.
     #[cfg(feature = "starsolve")]
     fn cursor_sky(&self) -> Option<(f64, f64)> {
+        if !self.analysis_matches_frame() { return None; }
         let (px, py) = self.cursor_pixel?;
         let frame = self.current_frame.as_ref()?;
         let sol = self.last_solve.as_ref()?.as_ref().ok()?;
@@ -1964,6 +1559,11 @@ impl ViewerApp {
             return;
         }
         if matches!(self.capture_state, CaptureState::Fits { .. }) && matches!(self.camera_source, CameraSource::FitsFile(_)) {
+            // A frame prepared ahead of the display may have been cancelled
+            // by Pause. Resume from the successor of the visible frame.
+            if self.fits_playback.paused.load(Ordering::Relaxed) && self.fits_playback.seek.load(Ordering::Relaxed) < 0 {
+                self.fits_step(1);
+            }
             self.fits_playback.paused.store(false, Ordering::Relaxed);
             self.capture_running = true;
             return;
@@ -1973,10 +1573,9 @@ impl ViewerApp {
     }
 
     fn stop_capture(&mut self) {
-        // Abandon any FITS load still in flight: invalidate its preview frame
-        // and drop the receiver, so a file that finishes loading after the
-        // user has moved to another source cannot start playing over it.
-        self.fits_load_gen.fetch_add(1, Ordering::Relaxed);
+        self.stop_recording();
+        #[cfg(feature = "starsolve")]
+        { self.has_source_frame = false; self.reset_solve(); }
         self.pending_fits_load = None;
         match std::mem::replace(&mut self.capture_state, CaptureState::Stopped) {
             CaptureState::Fits { _stop_tx } => {}
@@ -2020,12 +1619,14 @@ impl ViewerApp {
         self.pending_bg = None;
         self.frame_times.clear();
         self.fps = 0.0;
-        self.pump_drops.store(0, Ordering::Relaxed);
+        // A previous pump, FITS preview or playback thread may still be sending.
+        // Rotate both ends so it cannot reach the new display or recorder.
+        (self.frame_tx, self.frame_rx, self.pump_drops) = self.frame_tx.fresh();
         self.ui_drain_drops = 0;
-        while self.frame_rx.try_recv().is_ok() {}
-        if self.recording {
-            self.stop_recording();
-        }
+        self.bg_subtract_enabled = false;
+        self.bg_image = None;
+        self.bg_computed_pct = None;
+        self.bg_hist_range = None;
     }
 
     /// Install `frame` as the current frame, returning the outgoing frame's
@@ -2065,14 +1666,11 @@ impl ViewerApp {
         // starts once the whole file is in. Skipped if the user has moved on
         // to another source by then.
         let frame_tx = self.frame_tx.clone();
-        let load_gen = Arc::clone(&self.fits_load_gen);
-        let my_gen = load_gen.load(Ordering::Relaxed);
         std::thread::spawn(move || {
             let path_str = path.to_str().unwrap_or("").to_string();
             let preview = |mono, w, h, depth| {
-                if load_gen.load(Ordering::Relaxed) == my_gen {
-                    let _ = frame_tx.try_send(FrameData::from_pixels(mono, w, h, depth));
-                }
+                // The preview sender belongs exclusively to this source.
+                let _ = frame_tx.deliver(FrameData::from_pixels(mono, w, h, depth));
             };
             match fits_source::FitsSource::from_file_with_preview(&path_str, preview) {
                 Ok(source) => { let _ = tx.send(Ok((path, source))); }
@@ -2082,6 +1680,12 @@ impl ViewerApp {
     }
 
     fn poll_fits_load(&mut self) {
+        if let Some(result) = self.pending_fits_path.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.pending_fits_path = None;
+            if let Some(path) = result {
+                self.start_fits(path);
+            }
+        }
         if let Some(rx) = &self.pending_fits_load {
             if let Ok(result) = rx.try_recv() {
                 self.pending_fits_load = None;
@@ -2092,15 +1696,6 @@ impl ViewerApp {
                         let h = source.height;
                         let bd = source.bit_depth;
                         self.fits_frames = Some(source.frames());
-                        self.bg_image = None;
-                        self.bg_computed_pct = None;
-                        self.bg_hist_range = None;
-                        if nframes < 2 {
-                            self.bg_subtract_enabled = false;
-                        } else if self.bg_subtract_enabled {
-                            // Subtraction was left on from the previous file.
-                            self.recompute_background();
-                        }
                         let (stop_tx, stop_rx) = bounded(1);
                         self.fits_playback = Arc::new(FitsPlayback::new());
                         start_fits_capture(self.frame_tx.clone(), stop_rx, source, self.fits_fps.clone(), self.fits_playback.clone());
@@ -2142,7 +1737,7 @@ impl ViewerApp {
         if let Some(rx) = &self.pending_bg {
             if let Ok((pct, bg, elapsed)) = rx.try_recv() {
                 self.pending_bg = None;
-                self.bg_image = Some(bg);
+                self.bg_image = Some(Arc::new(bg));
                 self.bg_computed_pct = Some(pct);
                 self.bg_hist_range = None;
                 let nframes = self.fits_frames.as_ref().map_or(0, |f| f.num_frames());
@@ -2404,7 +1999,8 @@ impl ViewerApp {
     }
 
     /// Called after each successful open so the next launch reconnects.
-    fn persist_last_source(&self) {
+    fn persist_last_source(&mut self) {
+        self.recent_source = Some(self.camera_source.clone());
         if let Some(desc) = self.camera_source.descriptor() {
             let _ = std::fs::write(Self::last_source_path(), desc);
         }
@@ -2479,40 +2075,13 @@ impl ViewerApp {
                 }
             }
         }
-        // Collect the solve worker's last completed frame. Done on every UI
-        // update rather than only when a camera frame arrives, so `solve_busy`
-        // (and the "Solving…" indicator) reflects the worker, not the frame rate.
-        // Centroids and solve arrive together, so matched indices stay aligned.
         #[cfg(feature = "starsolve")]
-        if let Ok(out) = self.solve_rx.try_recv() {
-            self.solve_busy = false;
-            // A job dispatched before Solve was switched off lands here after
-            // the switch cleared everything; keeping it would bring the
-            // centroid and star overlays back on the next frame. Only the
-            // busy flag is taken from it.
-            if self.solve_enabled {
-                self.centroid_time_ms = out.extract_ms;
-                self.extract_error = out.extract_error;
-                self.psf_sigma_estimate = out.psf_sigma_estimate;
-                self.centroid_count = out.centroids.len();
-                self.last_centroids = out.centroids;
-                // Index-aligned with the centroids, so it is replaced with
-                // them even when this frame brought no solution.
-                self.last_field_match = out.field_match;
-                #[cfg(feature = "focus")]
-                if let Some(sample) = out.focus {
-                    self.focus_history.push(&sample, out.focuser.map(|(p, _)| p));
-                    #[cfg(has_focuser)]
-                    self.autofocus_sample(out.focuser, sample.hfr_px);
-                    self.focus_last = Some(sample);
-                }
-                if let Some(result) = out.solve {
-                    // Update FOV estimate from successful solve
-                    if let Ok(ref sol) = result {
-                        self.fov_estimate_deg = sol.fov_rad.to_degrees();
-                    }
-                    self.last_solve = Some(result);
-                }
+        {
+            self.poll_solve();
+            // Leave subsequent deliveries in the existing bounded display
+            // queue. Recording is independent and has already received them.
+            if self.staged_fits.is_some() {
+                return;
             }
         }
 
@@ -2535,9 +2104,7 @@ impl ViewerApp {
                     if bg.len() == frame.mono.len() {
                         // The subtracted result has negatives, so the frame
                         // becomes the F32 variant. `make_f32_mut` widens a U16
-                        // buffer once; the frame is still uniquely owned here
-                        // (ahead of the solve-worker dispatch and the recorder),
-                        // so an already-F32 buffer edits in place for free.
+                        // buffer once and copies shared floating-point buffers on write.
                         let mono = frame.mono.make_f32_mut();
                         for (px, bg_val) in mono.iter_mut().zip(bg.iter()) {
                             *px -= bg_val;
@@ -2557,146 +2124,145 @@ impl ViewerApp {
                     }
                 }
             }
-            match self.scale_mode {
-                ScaleMode::Auto => {
-                    let new_min = snap_floor(frame.hist.data_min, 100.0);
-                    let new_max = snap_ceil(frame.hist.data_max, 100.0);
-                    if new_min != self.display_params.scale_min || new_max != self.display_params.scale_max {
-                        self.display_params.scale_min = new_min;
-                        self.display_params.scale_max = new_max;
-                    }
-                }
-                ScaleMode::ZScale => {
-                    let (zmin, zmax) = zscale(&frame.mono);
-                    self.display_params.scale_min = zmin as f32;
-                    self.display_params.scale_max = zmax as f32;
-                }
-                ScaleMode::Full => {
-                    if self.bg_subtract_enabled && self.bg_image.is_some() {
-                        self.display_params.scale_min = frame.hist.data_min;
-                        self.display_params.scale_max = frame.hist.data_max;
-                    } else {
-                        self.display_params.scale_min = 0.0;
-                        self.display_params.scale_max = ((1u64 << frame.bit_depth) - 1) as f32;
-                    }
-                }
-                ScaleMode::Manual => {}
-            }
-            // Auto asinh pivot: the frame median is a robust sky-background
-            // estimate (stars occupy a negligible pixel fraction), and
-            // frame.hist already reflects background subtraction when enabled.
-            if self.asinh_auto_offset && matches!(self.display_params.transfer, imageview::TransferFn::Asinh) {
-                self.display_params.asinh_offset = frame.hist.percentile(0.5);
-            }
-            let now = Instant::now();
-            self.frame_times.push(now);
-            while self.frame_times.len() > 30 { self.frame_times.remove(0); }
-            if self.frame_times.len() >= 2 {
-                let dt = self.frame_times.last().unwrap().duration_since(self.frame_times[0]);
-                self.fps = (self.frame_times.len() - 1) as f64 / dt.as_secs_f64();
-            }
-            // Hand this frame to the worker (skipped while it is still busy).
-            // Off means off: no extraction job, no widening copy, nothing for
-            // the worker to do. The overlays were cleared when it was switched off.
             #[cfg(feature = "starsolve")]
-            if self.solve_enabled {
+            if self.capture_running && self.solve_enabled && self.overlays.settings.enabled
+                && matches!(self.camera_source, CameraSource::FitsFile(_))
+                && self.fits_frames.as_ref().is_some_and(|frames| frames.num_frames() > 1)
+                && self.analysis_matches_frame()
+                && self.current_frame.as_ref().is_some_and(|old| !old.mono.same_storage(&frame.mono))
+            {
+                // A cache hit can present immediately. On a miss the solver
+                // will publish the image and its own measurements together.
+                self.staged_fits = Some(frame);
+                self.solve_fits_if_needed();
+                return;
+            }
+            self.present_frame(frame);
+        }
+    }
+
+    fn present_frame(&mut self, frame: FrameData) {
+        let now = Instant::now();
+        self.frame_times.push(now);
+        while self.frame_times.len() > 30 { self.frame_times.remove(0); }
+        if self.frame_times.len() >= 2 {
+            let dt = self.frame_times.last().unwrap().duration_since(self.frame_times[0]);
+            self.fps = (self.frame_times.len() - 1) as f64 / dt.as_secs_f64();
+        }
+        // A single-image FITS replay shares the exact same immutable
+        // buffer. Recording and FPS still count every delivery.
+        let unchanged = self.current_frame.as_ref().is_some_and(|old|
+            old.width == frame.width && old.height == frame.height && old.bit_depth == frame.bit_depth &&
+            old.mono.same_storage(&frame.mono));
+        #[cfg(feature = "starsolve")]
+        {
+            self.has_source_frame = true;
+            if self.solve_enabled && !matches!(self.camera_source,CameraSource::FitsFile(_)) {
                 self.maybe_dispatch_solve(&frame.mono, frame.width, frame.height, frame.bit_depth);
             }
-
-            // Rebuild overlays from the most recent completed extraction. These
-            // may lag the displayed frame by a job; at these frame rates the
-            // difference is not visible, and it keeps the UI thread free.
-            //
-            // Capped: each centroid tessellates to a ~360-index ellipse, and
-            // wgpu aborts the process past a 256 MB buffer (~180k centroids).
-            // A daylight frame on a large sensor can fragment into far more —
-            // draw only the first (brightest; tetra3 sorts by mass) few
-            // thousand. Extraction and solving still see the full list.
+        }
+        if !unchanged {
             #[cfg(feature = "starsolve")]
-            if self.solve_enabled && self.show_centroids {
-                const MAX_CENTROID_OVERLAYS: usize = 4000;
-                // With "Matched" on and a solved frame, each centroid is drawn
-                // by what the catalog says about it; otherwise all alike.
-                let states = self
-                    .last_field_match
-                    .as_ref()
-                    .filter(|_| self.show_matched_stars)
-                    .map(|f| f.states.as_slice());
-                let items: Vec<overlays::OverlayItem> = self
-                    .last_centroids
-                    .iter()
-                    .take(MAX_CENTROID_OVERLAYS)
-                    .enumerate()
-                    .map(|(i, c)| overlays::centroid_overlay(c, states.and_then(|s| s.get(i)).copied()))
-                    .collect();
-                self.overlay_items = items;
-            } else {
-                self.overlay_items.clear();
+            if !self.capture_running && matches!(self.camera_source,CameraSource::FitsFile(_)) {
+                self.overlays.clear();
             }
-
-            // Per-star HFR labels from the last focus measurement, so tilt and
-            // field curvature show as a gradient of numbers across the frame.
-            #[cfg(feature = "focus")]
-            if self.focus_show_labels {
-                if let Some(sample) = &self.focus_last {
-                    for s in &sample.stars {
-                        self.overlay_items.push(overlays::OverlayItem::Marker {
-                            x: s.x,
-                            y: s.y,
-                            kind: overlays::MarkerKind::Label,
-                            label: Some(format!("{:.2}", s.hfr)),
-                        });
-                    }
-                }
-            }
-
-            // Append named bright star labels from last solve
-            #[cfg(feature = "starsolve")]
-            if self.show_star_names && self.show_matched_stars && self.show_centroids {
-                if let Some(Ok(ref sol)) = self.last_solve {
-                    let hw = frame.width as f32 / 2.0;
-                    let hh = frame.height as f32 / 2.0;
-                    for star in bright_stars::NAMED_STARS {
-                        if let Some((px, py)) = sol.world_to_pixel(star.ra_deg, star.dec_deg) {
-                            let px = px as f32;
-                            let py = py as f32;
-                            if px.abs() < hw && py.abs() < hh {
-                                self.overlay_items.push(overlays::OverlayItem::Marker {
-                                    x: px,
-                                    y: py,
-                                    kind: overlays::MarkerKind::Label,
-                                    label: Some(star.name.to_string()),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Record frame if recording
-            if self.recording {
-                self.record_frame(&frame);
-            }
-
             self.replace_current_frame(frame);
             self.frame_serial += 1;
+            self.apply_display_scale();
+        }
+    }
+
+    fn apply_display_scale(&mut self) {
+        let Some(frame)=&self.current_frame else {return};
+        match self.scale_mode {
+            ScaleMode::Auto => {
+                let new_min = snap_floor(frame.hist.data_min, 100.0);
+                let new_max = snap_ceil(frame.hist.data_max, 100.0);
+                if new_min != self.display_params.scale_min || new_max != self.display_params.scale_max {
+                    self.display_params.scale_min = new_min;
+                    self.display_params.scale_max = new_max;
+                }
+            }
+            ScaleMode::ZScale => {
+                let (zmin, zmax) = zscale(&frame.mono);
+                self.display_params.scale_min = zmin as f32;
+                self.display_params.scale_max = zmax as f32;
+            }
+            ScaleMode::Full => {
+                if self.bg_subtract_enabled && self.bg_image.is_some() {
+                    self.display_params.scale_min = frame.hist.data_min;
+                    self.display_params.scale_max = frame.hist.data_max;
+                } else {
+                    self.display_params.scale_min = 0.0;
+                    self.display_params.scale_max = ((1u64 << frame.bit_depth) - 1) as f32;
+                }
+            }
+            ScaleMode::Manual => {}
+        }
+        // Auto asinh pivot: the frame median is a robust sky-background
+        // estimate (stars occupy a negligible pixel fraction), and
+        // frame.hist already reflects background subtraction when enabled.
+        if self.asinh_auto_offset && matches!(self.display_params.transfer, imageview::TransferFn::Asinh) {
+            self.display_params.asinh_offset = frame.hist.percentile(0.5);
         }
     }
 
     // ── Side panel ──────────────────────────────────────────────────────────
 
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
+    fn welcome(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal();
-
-        // Poll pending FITS file dialog result (outside section closure)
-        if let Some(rx) = &self.pending_fits_path {
-            if let Ok(result) = rx.try_recv() {
-                if let Some(path) = result {
-                    self.start_fits(path);
-                }
-                self.pending_fits_path = None;
+        let busy = self.pending_fits_path.is_some() || self.pending_fits_load.is_some() || self.capture_running;
+        if !busy {
+            if let Some(path) = ui.input(|i| i.raw.dropped_files.iter().find_map(|file| {
+                let path = file.path();
+                matches!(path.extension()?.to_str()?.to_ascii_lowercase().as_str(), "fits" | "fit" | "fts")
+                    .then(|| path.to_owned())
+            })) {
+                self.start_fits(path);
+                return;
             }
         }
+        ui.vertical_centered(|ui| {
+            ui.add_space(((ui.available_height() - 212.0) * 0.44).max(4.0));
+            widgets::aperture(ui, &pal);
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("AstroViewer")
+                .font(egui::FontId::new(30.0, strong_family())).color(pal.text_primary));
+            ui.add_space(16.0);
+            if busy {
+                let message = if self.pending_fits_path.is_some() { "Choosing file…" }
+                    else if self.pending_fits_load.is_some() { "Loading FITS…" }
+                    else { "Waiting for a frame…" };
+                ui.label(egui::RichText::new(message).color(pal.text_secondary));
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let width = |label: &str, font| ui.painter().layout_no_wrap(label.to_owned(), font, pal.text_primary).size().x;
+                let actions_width = width("Open FITS…", egui::FontId::new(13.0, strong_family())) + 28.0
+                    + width("Connect Camera…", egui::FontId::proportional(12.0)) + 24.0 + 8.0;
+                ui.add_space(((ui.available_width() - actions_width) / 2.0).max(0.0));
+                if widgets::primary_button(ui, "Open FITS…", &pal).clicked() {
+                    self.open_fits_dialog();
+                }
+                if widgets::styled_button(ui, "Connect Camera…", &pal).clicked() {
+                    self.connect_dialog_open = true;
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("or drop a FITS file here").size(13.0).color(pal.text_secondary));
+            if let Some(source) = &self.recent_source {
+                ui.add_space(12.0);
+                let label = format!("Reopen {}", self.label_for(source));
+                if ui.add(egui::Button::new(egui::RichText::new(label).size(12.0).color(pal.text_secondary)).frame(false)).clicked() {
+                    self.open_source(source.clone());
+                }
+            }
+        });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal();
 
         section(ui, "Camera", &pal, |ui| {
             // Current source status line
@@ -2719,7 +2285,7 @@ impl ViewerApp {
                 // Transport: scrub, single-step and pause a multi-frame file.
                 let nframes = self.fits_frames.as_ref().map_or(0, |f| f.num_frames());
                 if nframes > 1 && matches!(self.capture_state, CaptureState::Fits { .. }) {
-                    let pos = self.fits_playback.pos.load(Ordering::Relaxed).min(nframes - 1);
+                    let pos = self.displayed_fits_index().min(nframes - 1);
                     let mut frame_no = pos as u32 + 1;
                     let scrubbed = widgets::tip(ui, "Drag to jump to a frame of the file", |ui| {
                         widgets::styled_slider_u32(ui, &mut frame_no, 1..=nframes as u32, "Frame", &pal).changed()
@@ -2762,12 +2328,11 @@ impl ViewerApp {
         }
 
         section(ui, "Display", &pal, |ui| {
-            let cmap_options: Vec<(ColormapKind, &str)> = ColormapKind::ALL.iter().map(|&k| (k, k.name())).collect();
-            let label_w = 65.0;
-            egui::Grid::new("display_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            let label_w = 64.0;
+            egui::Grid::new("display_grid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.set_width(label_w); ui.label("Colormap"); });
                 let changed = widgets::tip(ui, "False-color palette applied to the scaled pixel values", |ui| {
-                    widgets::combo_box(ui, "colormap", "", &mut self.colormap.kind, &cmap_options, &pal).changed()
+                    widgets::colormap_combo(ui, &mut self.colormap.kind, &pal).changed()
                 });
                 if changed {
                     self.colormap = Colormap::new(self.colormap.kind);
@@ -2804,12 +2369,12 @@ impl ViewerApp {
                         imageview::TransferFn::Asinh => "Asinh softening: larger values boost the faint end more strongly (log-spaced slider)",
                     };
                     widgets::tip(ui, gamma_tip, |ui| {
-                        ui.allocate_ui(egui::vec2(100.0, widgets::CONTROL_H), |ui| {
+                        ui.allocate_ui(egui::vec2(104.0, widgets::CONTROL_H), |ui| {
                             widgets::styled_slider_bare(ui, &mut log_gamma, -1.0..=log_max, &pal).changed();
                         });
                     });
                     self.display_params.gamma = 10.0_f32.powf(log_gamma);
-                    ui.label(egui::RichText::new(format!("{:.2}", self.display_params.gamma)).monospace().size(12.0));
+                    ui.add_sized([widgets::VALUE_W, widgets::CONTROL_H], egui::Label::new(egui::RichText::new(format!("{:.2}", self.display_params.gamma)).monospace().size(12.0)));
                 });
                 ui.end_row();
 
@@ -2830,7 +2395,7 @@ impl ViewerApp {
                             }
                         } else {
                             let (off_lo, off_hi) = (self.display_params.scale_min, self.display_params.scale_max);
-                            ui.allocate_ui(egui::vec2(100.0, widgets::CONTROL_H), |ui| {
+                            ui.allocate_ui(egui::vec2(44.0, widgets::CONTROL_H), |ui| {
                                 widgets::styled_slider_bare(ui, &mut self.display_params.asinh_offset, off_lo..=off_hi, &pal).changed();
                             });
                         }
@@ -2840,11 +2405,11 @@ impl ViewerApp {
                 }
             });
             ui.horizontal(|ui| {
-                ui.add_space(label_w + 8.0);
+
                 let tip = "Set the limits and stretch for the best view of this frame (T): \
                            black just under the sky background, white at the 99.9th percentile, \
                            asinh pivoted on the background. Switches Scale to Manual; adjust from there.";
-                if widgets::tip(ui, tip, |ui| widgets::styled_button(ui, "Auto Stretch", &pal).clicked()) {
+                if widgets::tip(ui, tip, |ui| widgets::primary_button(ui, "Auto Stretch", &pal).clicked()) {
                     self.auto_stretch();
                 }
                 let reset_label = match self.display_params.transfer {
@@ -2866,13 +2431,14 @@ impl ViewerApp {
                 // One row per limit: a slider for coarse moves and an exact
                 // entry beside it (the slider is coarse over a 16-bit range).
                 let step = ((range_hi - range_lo) / 2000.0).max(0.01) as f64;
-                let range_row = |ui: &mut egui::Ui, label: &str, value: &mut f32, tip: &str| {
+                let range_row = |ui: &mut egui::Ui, label: &str, color: egui::Color32, value: &mut f32, tip: &str| {
                     widgets::tip(ui, tip, |ui| {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(egui::vec2(label_w, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(label);
+                                let label_rect = ui.label(label).rect;
+                                ui.painter().circle_filled(label_rect.left_center() - egui::vec2(8.0, 0.0), 3.5, color);
                             });
-                            ui.allocate_ui(egui::vec2(100.0, widgets::CONTROL_H), |ui| {
+                            ui.allocate_ui(egui::vec2(104.0, widgets::CONTROL_H), |ui| {
                                 widgets::styled_slider_bare(ui, value, range_lo..=range_hi, &pal).changed();
                             });
                             widgets::value_box(ui, widgets::VALUE_W, egui::DragValue::new(value).range(range_lo..=range_hi).speed(step).max_decimals(1), &pal);
@@ -2880,8 +2446,8 @@ impl ViewerApp {
                     });
                 };
                 let dp = &mut self.display_params;
-                range_row(ui, "Min", &mut dp.scale_min, "Pixel value mapped to the bottom of the colormap. Drag the slider, type a value, or drag the red line on the histogram.");
-                range_row(ui, "Max", &mut dp.scale_max, "Pixel value mapped to the top of the colormap. Drag the slider, type a value, or drag the blue line on the histogram.");
+                range_row(ui, "Min", pal.range_min, &mut dp.scale_min, "Pixel value mapped to the bottom of the colormap. Drag the slider, type a value, or drag the Min handle on the histogram.");
+                range_row(ui, "Max", pal.range_max, &mut dp.scale_max, "Pixel value mapped to the top of the colormap. Drag the slider, type a value, or drag the Max handle on the histogram.");
                 if dp.scale_max < dp.scale_min {
                     dp.scale_max = dp.scale_min;
                 }
@@ -2898,6 +2464,31 @@ impl ViewerApp {
         });
 
         ui.add_space(4.0);
+
+        #[cfg(feature = "starsolve")]
+        section(ui, "Overlays", &pal, |ui| {
+            if !self.solve_enabled {
+                ui.small("Enable Solve to detect stars.");
+                if widgets::styled_button(ui, "Enable Solve", &pal).clicked() { self.solve_enabled = true; }
+            } else {
+                self.overlays.settings.controls(ui, &pal, self.ui_theme == widgets::UiTheme::Night);
+                if self.overlays.settings.names_visible() && self.current_frame.is_some() {
+                    if self.db_load.is_some() {
+                        ui.small("Loading star database…");
+                    } else if self.gen_rx.is_some() {
+                        ui.small("Building star database…");
+                    } else if self.solver_db.is_none() {
+                        ui.small("Star names need a database in Plate Solve.");
+                    } else if matches!(self.last_solve, Some(Err(_))) && !self.solve_busy {
+                        ui.small("Plate solve failed. Check the field of view in Plate Solve.");
+                    } else if !matches!(self.last_solve, Some(Ok(_))) {
+                        ui.small("Waiting for a plate solution to show names.");
+                    } else if !self.overlays.has_names() {
+                        ui.small("No stars from the name list in this field.");
+                    }
+                }
+            }
+        });
 
         section(ui, "Background", &pal, |ui| {
             let can_bg = self.fits_frames.as_ref().is_some_and(|f| f.num_frames() > 1);
@@ -2946,29 +2537,16 @@ impl ViewerApp {
         section(ui, "Statistics", &pal, |ui| {
             let lw = 65.0;
             egui::Grid::new("stats_grid").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
-                stat_row(ui, lw, "FPS", &format!("{:.1}", self.fps), &pal);
                 #[cfg(feature = "gev")]
                 if matches!(self.capture_state, CaptureState::Gev { .. }) {
                     stat_row(ui, lw, "Rx rate", &format!("{:.1} MB/s", self.gev_rate_mbps), &pal);
                 }
                 stat_row(ui, lw, "Dropped", &format!("{}", self.dropped_total()), &pal);
                 if let Some(frame) = &self.current_frame {
-                    stat_row(ui, lw, "Size", &format!("{} x {}", frame.width, frame.height), &pal);
-                    stat_row(ui, lw, "Bit depth", &format!("{}", frame.bit_depth), &pal);
                     stat_row(ui, lw, "Mean", &format!("{:.1}", frame.mean), &pal);
                     stat_row(ui, lw, "Std Dev", &format!("{:.1}", frame.stddev), &pal);
                 }
             });
-            ui.add_space(4.0);
-            if let (Some((px, py)), Some(val)) = (self.cursor_pixel, self.cursor_value) {
-                ui.label(egui::RichText::new(format!("({}, {}) = {:.0}", px, py, val)).monospace());
-            } else {
-                ui.label(egui::RichText::new("Hover the image for a pixel value").small().color(pal.text_secondary));
-            }
-            #[cfg(feature = "starsolve")]
-            if let Some((ra, dec)) = self.cursor_sky() {
-                ui.label(egui::RichText::new(format_ra_dec(ra, dec)).monospace());
-            }
         });
     }
 
@@ -3088,7 +2666,7 @@ impl ViewerApp {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    egui::RichText::new("drag the red / blue lines to set a manual display range")
+                    egui::RichText::new("Drag handles to set the range")
                         .size(11.0)
                         .color(pal.text_secondary),
                 );
@@ -3147,16 +2725,6 @@ impl ViewerApp {
         let plot_height = ui.available_height().max(80.0);
         let y_label = if log_y { "log₁₀(count+1)" } else { "" };
 
-        // A single coarse "nice" step (~4-5 lines) across whatever window is
-        // shown keeps the histogram surgical instead of graph-papery.
-        let grid_step = {
-            let raw = ((hi - lo) / 4.0).max(1e-6);
-            let mag = 10f64.powf(raw.log10().floor());
-            let norm = raw / mag;
-            let nice = if norm < 1.5 { 1.0 } else if norm < 3.0 { 2.0 } else if norm < 7.0 { 5.0 } else { 10.0 };
-            nice * mag
-        };
-
         // One grab zone, in screen pixels, shared by the hover highlight, the
         // drag start, and the resize cursor, so the three always agree and the
         // target stays the same size at any panel width or x-range.
@@ -3168,7 +2736,7 @@ impl ViewerApp {
             .show_axes([true, false])
             .allow_drag(false).allow_zoom(false).allow_scroll(false).allow_boxed_zoom(false)
             .show_grid([true, false])
-            .x_grid_spacer(egui_plot::uniform_grid_spacer(move |_| [grid_step, grid_step * 5.0, grid_step * 10.0]))
+            .x_grid_spacer(egui_plot::uniform_grid_spacer(hist_grid_steps))
             .x_axis_label("Pixel Value")
             .include_x(lo)
             .include_x(hi)
@@ -3178,9 +2746,9 @@ impl ViewerApp {
                 plot_ui.line(
                     egui_plot::Line::new("histogram", egui_plot::PlotPoints::from(main_line))
                         .color(pal.plot_line)
-                        .width(1.0)
+                        .width(1.5)
                         .fill(0.0)
-                        .fill_alpha(0.35),
+                        .fill_alpha(0.24),
                 );
                 for (name, color, pts) in rgb_lines {
                     plot_ui.line(
@@ -3208,20 +2776,27 @@ impl ViewerApp {
                     }
                 }
                 near_line = near_min || near_max;
-                let line_style = |near: bool, bright: egui::Color32, base: (u8, u8, u8)| -> (egui::Color32, f32) {
-                    if near {
-                        (bright, 4.0)
-                    } else if manual {
-                        (egui::Color32::from_rgba_unmultiplied(base.0, base.1, base.2, 200), 3.0)
-                    } else {
-                        (egui::Color32::from_rgba_unmultiplied(base.0, base.1, base.2, 110), 2.0)
-                    }
-                };
-                let (min_c, min_w) = line_style(near_min, egui::Color32::from_rgb(252, 85, 85), (220, 50, 50));
-                plot_ui.vline(egui_plot::VLine::new("scale_min", smin).color(min_c).width(min_w).style(egui_plot::LineStyle::Solid));
-                let (max_c, max_w) = line_style(near_max, egui::Color32::from_rgb(96, 165, 250), (59, 130, 246));
-                plot_ui.vline(egui_plot::VLine::new("scale_max", smax).color(max_c).width(max_w).style(egui_plot::LineStyle::Solid));
+                for (name, x, color, near) in [
+                    ("Min", smin, pal.range_min, near_min),
+                    ("Max", smax, pal.range_max, near_max),
+                ] {
+                    let stroke = if manual || near { color } else { color.gamma_multiply(0.6) };
+                    plot_ui.vline(egui_plot::VLine::new(name, x).color(stroke).width(if near { 2.5 } else { 1.5 }));
+                }
             });
+
+        let transform = &plot_resp.transform;
+        let bounds = *transform.frame();
+        let painter = ui.painter_at(bounds);
+        for (value, color) in [(smin, pal.range_min), (smax, pal.range_max)] {
+            let x = transform.position_from_point_x(value);
+            let top = bounds.top();
+            painter.add(egui::Shape::convex_polygon(vec![
+                egui::pos2(x - 6.0, top), egui::pos2(x + 6.0, top),
+                egui::pos2(x + 6.0, top + 8.0), egui::pos2(x, top + 14.0),
+                egui::pos2(x - 6.0, top + 8.0),
+            ], color, egui::Stroke::NONE));
+        }
 
         // ── Drag handling ───────────────────────────────────────────────────
         if near_line || self.hist_drag.is_some() {
@@ -4376,38 +3951,10 @@ impl ViewerApp {
                 widgets::styled_checkbox(ui, &mut self.solve_enabled, "Solve", &pal).changed();
             });
             if was_enabled && !self.solve_enabled {
-                // Nothing produced while off should linger: stale centroids
-                // would otherwise keep being drawn over every new frame, and a
-                // stale lock would keep seeding FOV/attitude hints.
-                self.last_solve = None;
-                self.last_field_match = None;
-                self.extract_error = None;
-                self.last_centroids.clear();
-                self.centroid_count = 0;
-                self.overlay_items.clear();
-                #[cfg(feature = "focus")]
-                {
-                    self.focus_last = None;
-                }
+                self.reset_solve();
             }
-            // Overlay switches live beside the pipeline that produces them.
-            widgets::tip(ui, "Marks at extracted star centroids, cyan (faint) to yellow (bright); zoom in for the shape ellipse. Hold H to hide all overlays", |ui| {
-                widgets::styled_checkbox(ui, &mut self.show_centroids, "Centroids", &pal).changed();
-            });
-            widgets::tip(
-                ui,
-                "Mark each centroid by what the catalog says about it:\n\
-                 +  used in the solve\n\
-                 ×  catalog star, not used in the solve\n\
-                 amber ring  bright, but no catalog star there\n\
-                 side ticks  faint, no catalog star found\n\
-                 Hold H to hide all overlays",
-                |ui| {
-                widgets::styled_checkbox(ui, &mut self.show_matched_stars, "Matched", &pal).changed();
-            });
-            widgets::tip(ui, "Labels for named bright stars in the solved field (needs Centroids and Matched)", |ui| {
-                widgets::styled_checkbox(ui, &mut self.show_star_names, "Names", &pal).changed();
-            });
+            widgets::styled_checkbox(ui, &mut self.overlays.settings.enabled, "Overlays", &pal)
+                .on_hover_text("Configure layers in the sidebar. Hold H to hide.");
             ui.separator();
 
             // Database
@@ -4441,8 +3988,7 @@ impl ViewerApp {
                 ui.label(egui::RichText::new("DB").color(pal.status_ok));
                 if widgets::styled_button(ui, "Unload", &pal).clicked() {
                     self.solver_db = None;
-                    self.last_solve = None;
-                    self.last_field_match = None;
+                    self.reset_solve();
                 }
             }
 
@@ -4516,9 +4062,14 @@ impl ViewerApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::tip(ui, "Restore every extraction parameter to its default.\nDouble-click a parameter's name to reset just that one.", |ui| widgets::styled_button(ui, "Reset", &pal).clicked()) {
                     self.centroid_config = tetra3::CentroidExtractionConfig::default();
+                    self.inactive_solver_gain = 1.0;
                 }
             });
         });
+
+        if self.overlays.settings.enabled {
+            self.overlays.settings.legend(ui, &pal, self.ui_theme == widgets::UiTheme::Night);
+        }
 
         // ── Loaded database details ─────────────────────────────────────────
         if let Some(db) = self.solver_db.as_ref() {
@@ -4534,7 +4085,7 @@ impl ViewerApp {
             egui::Frame::new()
                 .fill(pal.bg_surface)
                 .stroke(egui::Stroke::new(1.0, pal.section_border))
-                .corner_radius(egui::CornerRadius::same(6))
+                .corner_radius(egui::CornerRadius::same(4))
                 .inner_margin(egui::Margin { left: 8, right: 8, top: 5, bottom: 5 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -4675,6 +4226,36 @@ impl ViewerApp {
             });
         });
 
+        egui::CollapsingHeader::new(egui::RichText::new("Advanced").strong().color(pal.accent))
+            .id_salt("plate_solve_advanced")
+            .default_open(false)
+            .show(ui, |ui| {
+                let cfg = &mut self.centroid_config;
+                ui.horizontal_wrapped(|ui| {
+                    widgets::styled_checkbox(ui, &mut cfg.fit_psf, "PSF fitting", &pal)
+                        .on_hover_text("Refine clean star positions with a Gaussian fit using PSF σ. If a fit fails, keep the original centroid.");
+                    ui.add_space(12.0);
+                    let mut enabled = cfg.gain_e_per_adu.is_some();
+                    if widgets::styled_checkbox(ui, &mut enabled, "Camera gain", &pal)
+                        .on_hover_text("Include photon shot noise in position uncertainties and PSF fit weights. This does not change the camera hardware.")
+                        .changed()
+                    {
+                        if enabled {
+                            cfg.gain_e_per_adu = Some(self.inactive_solver_gain);
+                        } else if let Some(gain) = cfg.gain_e_per_adu.take() {
+                            self.inactive_solver_gain = gain;
+                        }
+                    }
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let gain = cfg.gain_e_per_adu.as_mut().unwrap_or(&mut self.inactive_solver_gain);
+                        widgets::value_box(ui, 84., egui::DragValue::new(gain)
+                            .speed(0.01).range(0.000001..=f64::MAX).min_decimals(2).max_decimals(6), &pal)
+                            .on_hover_text("Enter the calibrated electrons per digital count for this image.");
+                        ui.label("e⁻/ADU");
+                    });
+                });
+            });
+
         if let Some(name) = reset_param.get() {
             let def = tetra3::CentroidExtractionConfig::default();
             let cfg = &mut self.centroid_config;
@@ -4791,10 +4372,10 @@ impl ViewerApp {
                 widgets::styled_checkbox(ui, &mut self.focus_use_roi, "ROI only", &pal).changed();
             });
             widgets::tip(ui, "Write each measured star's HFR next to it on the image. A gradient of values across the frame shows tilt or field curvature.", |ui| {
-                widgets::styled_checkbox(ui, &mut self.focus_show_labels, "Label stars", &pal).changed();
+                widgets::styled_checkbox(ui, &mut self.overlays.settings.hfr, "Label stars", &pal).changed();
             });
             ui.separator();
-            widgets::tip(ui, "HFR: half flux radius of the brightest stars, smaller is better. Sharpness: whole-frame contrast, larger is better; useful far from focus when no stars are detected.", |ui| {
+            widgets::tip(ui, &format!("{}\nSharpness measures whole-frame contrast. Higher is better, even when no stars are detected.", overlays::HFR_HELP), |ui| {
                 widgets::combo_box(ui, "focus_plot", "Plot", &mut self.focus_plot,
                     &[
                         (FocusPlot::Hfr, "HFR"),
@@ -4837,7 +4418,8 @@ impl ViewerApp {
                 let mid = egui::FontId::monospace(20.0);
                 let small = egui::FontId::proportional(12.0);
 
-                ui.label(egui::RichText::new("HFR").color(dim).font(small.clone()));
+                ui.label(egui::RichText::new("Median HFR").color(dim).font(small.clone()))
+                    .on_hover_text(overlays::HFR_HELP);
                 let hfr = latest.and_then(|p| p.hfr_px);
                 let hfr_txt = hfr.map_or("--.--".to_string(), |h| format!("{:.2}", h));
                 let hfr_color = match (hfr, best.and_then(|b| b.hfr_px)) {
@@ -4930,7 +4512,7 @@ impl ViewerApp {
     fn autofocus_bar(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal();
         let running = self.autofocus.as_ref().is_some_and(|a| a.is_running());
-        let can_start = self.focuser.is_some() && self.solve_enabled && !running;
+        let can_start = self.focuser.is_some() && self.solve_enabled && !running && self.live_focus_stream();
         let mut start = false;
         let mut abort = false;
         ui.horizontal_wrapped(|ui| {
@@ -4969,6 +4551,8 @@ impl ViewerApp {
                 ("Connect a focuser in the side panel".to_string(), pal.status_warn)
             } else if !self.solve_enabled && !running {
                 ("Needs Solve on".to_string(), pal.status_warn)
+            } else if !running && !self.live_focus_stream() {
+                ("Waiting for live camera frames".to_string(), pal.status_warn)
             } else if let Some(af) = &self.autofocus {
                 let (done, total) = af.progress();
                 let color = match af.outcome() {
@@ -5329,29 +4913,31 @@ fn connect_group_header(ui: &mut egui::Ui, title: &str, pal: &widgets::Palette) 
 }
 
 fn section(ui: &mut egui::Ui, title: &str, pal: &widgets::Palette, content: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(pal.section_body_fill)
-        .stroke(egui::Stroke::new(1.0, pal.section_border))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin { left: 1, right: 1, top: 1, bottom: 1 })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let header_h = 24.0;
-            let header_rect = {
-                let avail = ui.available_rect_before_wrap();
-                let rect = egui::Rect::from_min_size(avail.min, egui::vec2(avail.width(), header_h));
-                ui.painter().rect_filled(rect, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, pal.section_header_fill);
-                ui.painter().hline(rect.x_range(), rect.max.y, egui::Stroke::new(1.0, pal.section_border));
-                rect
-            };
-            let galley = ui.painter().layout_job(eyebrow_job(title, pal));
-            let gy = header_rect.center().y - galley.size().y / 2.0;
-            ui.painter().galley(egui::pos2(header_rect.min.x + 10.0, gy), galley, pal.section_header_text);
-            ui.allocate_space(egui::vec2(0.0, header_h));
-            egui::Frame::new()
-                .inner_margin(egui::Margin { left: 9, right: 9, top: 8, bottom: 8 })
-                .show(ui, |ui| { ui.spacing_mut().item_spacing.y = 5.0; content(ui); });
+    let id = ui.make_persistent_id(("section", title));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    let p = ui.painter();
+    p.hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, pal.section_border));
+    let text = p.layout_job(eyebrow_job(title, pal));
+    p.galley(egui::pos2(rect.left(), rect.center().y - text.size().y / 2.0), text, pal.section_header_text);
+    let center = egui::pos2(rect.right() - 8.0, rect.center().y);
+    let axis = if open { egui::Vec2::Y } else { egui::Vec2::X };
+    let wing = axis.rot90() * 4.0;
+    let color = if response.hovered() { pal.accent } else { pal.text_secondary };
+    p.add(egui::Shape::line(vec![center - axis * 2.0 - wing, center + axis * 2.0, center - axis * 2.0 + wing], egui::Stroke::new(1.5, color)));
+    widgets::focus_ring(p, &response, rect, 4.into(), pal);
+    if open {
+        ui.push_id(title, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            content(ui);
         });
+        ui.add_space(4.0);
+    }
 }
 
 #[cfg(any(feature = "svbony", feature = "toupcam"))]
@@ -5408,11 +4994,6 @@ const KEY_HIDE_OVERLAYS: egui::Key = egui::Key::H;
 
 impl eframe::App for ViewerApp {
     fn on_exit(&mut self) {
-        // Finish any in-flight recording first: the writer thread is joined
-        // so the FITS file is flushed and closed before the process exits.
-        if self.rec_tx.is_some() || self.rec_join.is_some() {
-            self.stop_recording();
-        }
         self.stop_capture();
         #[cfg(feature = "starsolve")]
         self.save_config();
@@ -5429,6 +5010,9 @@ impl eframe::App for ViewerApp {
         self.poll_log();
         #[cfg(feature = "gev")]
         self.update_gev_rate();
+        if self.pending_fits_path.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.poll_fits_load();
         self.poll_bg();
         self.poll_network_discovery();
@@ -5455,7 +5039,7 @@ impl eframe::App for ViewerApp {
         // While capturing, frames wake the UI instantly via the pump thread;
         // this slow tick only keeps telemetry, logs, and INDI property updates
         // flowing between frames.
-        if self.capture_running { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+        if self.capture_running || self.recording.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
         #[cfg(has_focuser)]
         if self.focuser.as_ref().is_some_and(|f| f.moving) { ctx.request_repaint_after(std::time::Duration::from_millis(50)); }
         #[cfg(feature = "eaf")]
@@ -5500,6 +5084,15 @@ impl eframe::App for ViewerApp {
         // ones stay quiet while any widget has keyboard focus (text fields,
         // drag values) so typing never trips them.
         let typing = ctx.egui_wants_keyboard_input();
+        if self.help_page.is_some() && !typing
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.help_page = None;
+        }
+        let previous_scale = (self.scale_mode,self.display_params.transfer);
+        #[cfg(feature = "starsolve")]
+        if self.overlays.pinned.is_some() && !typing && ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)) {
+            self.overlays.pinned=None;
+        }
         self.overlays_hidden = !typing && ctx.input(|i| i.key_down(KEY_HIDE_OVERLAYS));
         let (sc_open, sc_connect, sc_quit, sc_side, sc_bottom, sc_play, sc_record) = ctx.input_mut(|i| (
             i.consume_shortcut(&SC_OPEN),
@@ -5550,7 +5143,7 @@ impl eframe::App for ViewerApp {
             }
         }
         if sc_record {
-            if self.recording { self.stop_recording(); } else { self.start_recording(); }
+            if self.recording.is_some() { self.stop_recording(); } else { self.start_recording(); }
         }
 
         // Menu bar
@@ -5570,7 +5163,7 @@ impl eframe::App for ViewerApp {
                             ui.close();
                         }
                         ui.separator();
-                        if self.recording {
+                        if self.recording.is_some() {
                             if ui.add(egui::Button::new("Stop Recording").shortcut_text(ctx.format_shortcut(&SC_RECORD))).clicked() {
                                 self.stop_recording();
                                 ui.close();
@@ -5657,14 +5250,15 @@ impl eframe::App for ViewerApp {
                         #[cfg(feature = "starsolve")]
                         {
                             ui.separator();
-                            if menu_check(ui, self.show_centroids, "Show Centroids") {
-                                self.show_centroids = !self.show_centroids;
+                            let overlays_visible = self.solve_enabled && self.overlays.settings.enabled;
+                            if menu_check(ui, overlays_visible, "Show Overlays") {
+                                self.solve_enabled = true;
+                                self.overlays.settings.enabled = !overlays_visible;
                             }
-                            if menu_check(ui, self.show_matched_stars, "Show Matched Stars") {
-                                self.show_matched_stars = !self.show_matched_stars;
-                            }
-                            if menu_check(ui, self.show_star_names, "Show Star Names") {
-                                self.show_star_names = !self.show_star_names;
+                            let names_visible = self.solve_enabled && self.overlays.settings.names_visible();
+                            if menu_check(ui, names_visible, "Show Star Names") {
+                                self.solve_enabled = true;
+                                self.overlays.settings.set_names(!names_visible);
                             }
                         }
                     });
@@ -5724,6 +5318,7 @@ impl eframe::App for ViewerApp {
                             }
                         }
                     });
+                    self.help_menu(ui);
                 });
             });
 
@@ -5738,84 +5333,45 @@ impl eframe::App for ViewerApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    // Toggle side panel
-                    let sidebar_icon = if self.side_panel_open { "\u{25E8}" } else { "\u{25E7}" };
-                    let sidebar_btn = ui.add(egui::Button::new(
-                        egui::RichText::new(sidebar_icon).size(16.0)
-                    ).min_size(egui::vec2(28.0, 0.0)));
-                    if sidebar_btn.clicked() {
+                    use widgets::{transport_button, Icon};
+                    if transport_button(ui, Icon::Sidebar(self.side_panel_open), "Toggle side panel", &pal)
+                        .on_hover_text(format!("Toggle side panel ({})", ctx.format_shortcut(&SC_SIDE_PANEL))).clicked()
+                    {
                         self.side_panel_open = !self.side_panel_open;
                     }
-                    sidebar_btn.on_hover_text(format!("Toggle side panel ({})", ctx.format_shortcut(&SC_SIDE_PANEL)));
                     ui.separator();
                     let play_sc = ctx.format_shortcut(&SC_PLAY);
                     if self.capture_running {
-                        if widgets::styled_button(ui, "\u{23F9}  Stop", &pal)
-                            .on_hover_text(format!("Stop capture ({play_sc})"))
-                            .clicked()
+                        if transport_button(ui, Icon::Stop, "Stop", &pal)
+                            .on_hover_text(format!("Stop capture ({play_sc})")).clicked()
                         {
                             self.pause_or_stop();
                         }
-                    } else if widgets::tip(
-                        ui,
-                        &if matches!(self.camera_source, CameraSource::None) {
-                            format!("No source selected: opens the Connect dialog ({play_sc})")
-                        } else {
-                            format!("Start capture from the selected source ({play_sc})")
-                        },
-                        |ui| widgets::primary_button(ui, "\u{25B6}  Play", &pal).clicked(),
-                    ) {
+                    } else if transport_button(ui, Icon::Play, "Play", &pal)
+                        .on_hover_text(format!("Start capture or choose a source ({play_sc})")).clicked()
+                    {
                         self.play_or_resume();
                     }
-                    ui.separator();
-                    // The record/stop control. Red record semantics (filled
-                    // circle to start, filled square to stop) so idle vs.
-                    // recording is unmistakable; sized to match the other
-                    // transport buttons via the shared icon_button helper.
-                    let rec_red = pal.status_err;
-                    if self.recording {
-                        // Blinking "armed" indicator to the left of the button.
-                        // Honor reduced-motion: hold the dot solid if requested.
-                        let reduced_motion = ui.style().animation_time <= 0.0;
-                        let alpha = if reduced_motion {
-                            255
-                        } else {
-                            let t = ui.input(|i| i.time);
-                            (((t * 3.0).sin() * 0.5 + 0.5) * 200.0) as u8 + 55
-                        };
-                        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 26.0), egui::Sense::hover());
-                        ui.painter().circle_filled(
-                            dot_rect.center(),
-                            4.0,
-                            egui::Color32::from_rgba_unmultiplied(220, 40, 40, alpha),
-                        );
-                        let tip = format!("Stop recording ({})", ctx.format_shortcut(&SC_RECORD));
-                        if widgets::tip(ui, &tip, |ui| widgets::icon_button(ui, "\u{25A0}", rec_red, "Stop", &pal).clicked()) {
+                    let record_sc = ctx.format_shortcut(&SC_RECORD);
+                    if let Some(rec) = &self.recording {
+                        let secs = rec.started.elapsed().as_secs();
+                        let label = format!("REC  {:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                        if transport_button(ui, Icon::Recording, &label, &pal)
+                            .on_hover_text(format!("Stop recording ({record_sc})")).clicked()
+                        {
                             self.stop_recording();
                         }
-                    } else {
-                        let tip = format!(
-                            "Record incoming frames to a FITS file in {} ({})",
-                            Self::recordings_dir().display(),
-                            ctx.format_shortcut(&SC_RECORD),
-                        );
-                        if widgets::tip(ui, &tip, |ui| widgets::icon_button(ui, "\u{25CF}", rec_red, "Record", &pal).clicked()) {
-                            self.start_recording();
-                        }
+                    } else if transport_button(ui, Icon::Record, "Record", &pal)
+                        .on_hover_text(format!("Record FITS in {} ({record_sc})", Self::recordings_dir().display())).clicked()
+                    {
+                        self.start_recording();
                     }
-                    // Display settings (colormap, scale, theme) live in the
-                    // DISPLAY panel + View/Theme menus; the toolbar stays a
-                    // transport bar. fps reads on the right.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.label(egui::RichText::new(format!("{:.1} fps", self.fps)).monospace().size(13.0).color(pal.accent))
-                            .on_hover_text("Frames per second reaching the display");
                         // Zoom group (laid out right to left). Scroll or pinch
                         // over the image zooms at the cursor; these are the
                         // discoverable, clickable equivalents.
                         if self.current_frame.is_some() {
-                            ui.separator();
-                            ui.spacing_mut().item_spacing.x = 4.0;
                             let fmt = |sc: &egui::KeyboardShortcut| ctx.format_shortcut(sc);
                             if widgets::tip(ui, &format!("One image pixel per screen pixel ({})", fmt(&SC_ZOOM_ACTUAL)), |ui| widgets::styled_button(ui, "1:1", &pal).clicked()) {
                                 self.image_viewer.zoom_actual();
@@ -5823,16 +5379,14 @@ impl eframe::App for ViewerApp {
                             if widgets::tip(ui, &format!("Fit the whole frame in view ({}, or double-click the image)", fmt(&SC_ZOOM_FIT)), |ui| widgets::styled_button(ui, "Fit", &pal).clicked()) {
                                 self.image_viewer.zoom_fit();
                             }
-                            if widgets::tip(ui, &format!("Zoom in ({}, or scroll over the image)", fmt(&SC_ZOOM_IN)), |ui| widgets::styled_button(ui, "+", &pal).clicked()) {
-                                self.image_viewer.zoom_by(imageview::ZOOM_STEP);
-                            }
                             let pct = self.image_viewer.zoom_percent();
                             let pct_text = if pct < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") };
-                            let color = if self.image_viewer.is_zoomed() { pal.text_primary } else { pal.text_secondary };
-                            ui.add_sized([52.0, 18.0], egui::Label::new(egui::RichText::new(pct_text).monospace().size(12.0).color(color)))
-                                .on_hover_text("Display scale: 100% is one image pixel per screen pixel.\nDrag the image to pan when zoomed in.");
-                            if widgets::tip(ui, &format!("Zoom out ({})", fmt(&SC_ZOOM_OUT)), |ui| widgets::styled_button(ui, "\u{2212}", &pal).clicked()) {
-                                self.image_viewer.zoom_by(1.0 / imageview::ZOOM_STEP);
+                            let step = widgets::zoom_control(ui, &pct_text, self.image_viewer.is_zoomed(), [
+                                &format!("Zoom out ({})", fmt(&SC_ZOOM_OUT)),
+                                &format!("Zoom in ({})", fmt(&SC_ZOOM_IN)),
+                            ], &pal);
+                            if step != 0 {
+                                self.image_viewer.zoom_by(imageview::ZOOM_STEP.powi(step));
                             }
                         }
                     });
@@ -5845,7 +5399,7 @@ impl eframe::App for ViewerApp {
         let unread_last = self.unread_log().last().map(|e| e.message.clone());
         let mut open_log = false;
         egui::Panel::bottom("status_bar")
-            .exact_size(22.0)
+            .exact_size(26.0)
             .frame(egui::Frame::new()
                 .fill(pal.statusbar_fill)
                 .inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 2 })
@@ -5853,23 +5407,27 @@ impl eframe::App for ViewerApp {
             )
             .show(ui, |ui| {
                 let dim = pal.text_secondary;
-                let small = 11.0;
+                let small = 12.0;
                 let sep = |ui: &mut egui::Ui| {
                     ui.label(egui::RichText::new("·").size(small).color(dim));
                 };
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    if self.recording {
-                        ui.label(egui::RichText::new(format!(
-                            "\u{25CF} REC {} · {} frames",
-                            self.rec_filename, self.rec_frame_count
-                        )).size(small).monospace().color(pal.status_err));
+                    if let Some(rec) = &self.recording {
+                        ui.label(egui::RichText::new(format!("{} written", rec.written.load(Ordering::Relaxed)))
+                            .size(small).monospace().color(pal.status_err))
+                            .on_hover_text(rec.path.display().to_string());
                         sep(ui);
                     }
 
                     // Source · dimensions · bit depth
-                    ui.label(egui::RichText::new(self.source_label()).size(small).monospace().color(dim));
+                    let source = self.source_label();
+                    let source_w = ui.painter().layout_no_wrap(source.clone(), egui::FontId::proportional(small), dim)
+                        .size().x.min(ui.available_width() * 0.22);
+                    ui.add_sized([source_w, 18.0],
+                        egui::Label::new(egui::RichText::new(&source).size(small).color(dim)).truncate())
+                        .on_hover_text(source);
                     if let Some(frame) = &self.current_frame {
                         sep(ui);
                         ui.label(egui::RichText::new(format!("{}×{}", frame.width, frame.height))
@@ -5877,6 +5435,9 @@ impl eframe::App for ViewerApp {
                         sep(ui);
                         ui.label(egui::RichText::new(format!("{}-bit", frame.bit_depth))
                             .size(small).monospace().color(pal.text_primary));
+                        sep(ui);
+                        ui.label(egui::RichText::new(format!("{:.1} fps", self.fps)).monospace().size(small).color(dim))
+                            .on_hover_text("Frames per second reaching the display");
                     }
 
                     // Right group: solve status + cursor readout
@@ -5886,13 +5447,16 @@ impl eframe::App for ViewerApp {
                         // message, clickable through to the Log tab.
                         if let Some(last) = unread_last {
                             let color = if unread_err { pal.status_err } else { pal.status_warn };
-                            let mut msg = last.clone();
-                            if msg.chars().count() > 60 {
-                                msg = msg.chars().take(57).collect::<String>() + "…";
-                            }
-                            let text = format!("\u{26A0} {}  {}", unread_count, msg);
-                            let r = ui.add(egui::Label::new(egui::RichText::new(text).size(small).color(color)).sense(egui::Sense::click()));
-                            if r.on_hover_text("Open the Log tab").clicked() {
+                            let width = (ui.available_width() - 400.0).clamp(48.0, 340.0);
+                            let text = if width < 96.0 {
+                                format!("⚠ {unread_count}")
+                            } else {
+                                format!("⚠ {unread_count}  {last}")
+                            };
+                            let r = ui.add_sized([width, 18.0], egui::Label::new(
+                                egui::RichText::new(text).size(small).color(color)
+                            ).truncate().sense(egui::Sense::click()));
+                            if r.on_hover_text(format!("{last}\nOpen the Log tab")).clicked() {
                                 open_log = true;
                             }
                             sep(ui);
@@ -5948,7 +5512,7 @@ impl eframe::App for ViewerApp {
             let resp = panel
                 .frame(egui::Frame::new()
                     .fill(pal.panel_fill)
-                    .inner_margin(egui::Margin { left: 6, right: 6, top: 8, bottom: 6 })
+                    .inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 8 })
                 )
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| { self.side_panel(ui); });
@@ -6001,7 +5565,11 @@ impl eframe::App for ViewerApp {
                                 ui.label("Camera support not compiled in");
                             }
                             #[cfg(feature = "starsolve")]
-                            BottomTab::PlateSolve => self.plate_solve_content(ui),
+                            BottomTab::PlateSolve => {
+                                egui::ScrollArea::vertical().id_salt("plate_solve_scroll").show(ui, |ui| {
+                                    self.plate_solve_content(ui);
+                                });
+                            }
                             #[cfg(feature = "focus")]
                             BottomTab::Focus => self.focus_content(ui),
                             BottomTab::Log => self.log_content(ui),
@@ -6015,17 +5583,14 @@ impl eframe::App for ViewerApp {
             self.bottom_panel_height = resp.response.rect.height();
         }
 
-        // Update display params with current palette colors
+        // Apply UI changes even if the source is paused.
         self.display_params.axes_text_color = pal.axes_text;
         self.display_params.axes_stroke_color = pal.axes_stroke;
-        self.display_params.overlay_colors = overlays::OverlayColors {
-            dim: pal.overlay_dim,
-            bright: pal.overlay_bright,
-            matched: pal.overlay_matched,
-            unmatched: pal.status_warn,
-            catalog: pal.overlay_catalog,
-            label: pal.overlay_label,
-        };
+        if previous_scale != (self.scale_mode,self.display_params.transfer) {
+            self.apply_display_scale();
+        }
+        #[cfg(feature = "starsolve")]
+        self.solve_fits_if_needed();
         self.display_params.roi_color = pal.roi_outline;
 
         // Central panel
@@ -6036,39 +5601,20 @@ impl eframe::App for ViewerApp {
             )
             .show(ui, |ui| {
             if let Some(frame) = &self.current_frame {
-                let resp = self.image_viewer.show(ui, &frame.mono, self.frame_serial, frame.width, frame.height, &self.display_params, &self.colormap, if self.overlays_hidden { &[] } else { &self.overlay_items });
+                let still = !self.capture_running || self.fits_frames.as_ref().is_some_and(|f|f.num_frames()==1);
+                let resp = self.image_viewer.show(ui, &frame.mono, self.frame_serial, frame.width, frame.height, &self.display_params, &self.colormap, still);
+                #[cfg(feature = "starsolve")]
+                if let Some((response,rect)) = resp.view.filter(|_| !self.overlays_hidden && self.analysis_matches_frame()) {
+                    self.overlays.draw(ui, overlays::View {
+                        response:&response, center:rect.center(), scale:rect.width()/frame.width as f32,
+                        size:[frame.width,frame.height], pal:&pal, night:self.ui_theme==widgets::UiTheme::Night,
+                        solution:self.last_solve.as_ref().and_then(|r|r.as_ref().ok()),
+                    });
+                }
                 self.cursor_pixel = resp.hovered_pixel;
                 self.cursor_value = resp.hovered_value;
             } else {
-                let pal2 = self.pal();
-                let source = self.source_label();
-                let has_source = !matches!(self.camera_source, CameraSource::None);
-                let cmap_name = self.colormap.kind.name();
-                let dialog_pending = self.pending_fits_path.is_some();
-                let mut open = false;
-                ui.vertical_centered(|ui| {
-                    ui.add_space((ui.available_height() * 0.30).max(24.0));
-                    ui.label(egui::RichText::new("AstroViewer")
-                        .font(egui::FontId::new(30.0, strong_family()))
-                        .color(pal2.text_secondary));
-                    ui.add_space(8.0);
-                    let hint = if has_source {
-                        format!("Press Play to start  {}", source)
-                    } else {
-                        "Open a FITS file or connect a camera to begin".to_string()
-                    };
-                    ui.label(egui::RichText::new(hint).size(13.0).color(pal2.text_secondary));
-                    ui.add_space(18.0);
-                    if !dialog_pending && widgets::primary_button(ui, "Open FITS\u{2026}", &pal2).clicked() {
-                        open = true;
-                    }
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new(format!("Colormap  {}", cmap_name))
-                        .size(11.0).monospace().color(pal2.text_secondary));
-                });
-                if open {
-                    self.open_fits_dialog();
-                }
+                self.welcome(ui);
             }
         });
 
@@ -6077,61 +5623,13 @@ impl eframe::App for ViewerApp {
 
         // Connect-to-source window
         self.connect_dialog(&ctx);
-    }
-}
-
-/// Wall-clock budget for a single live plate-solve attempt.
-///
-/// Measured against real captures: a solve that is going to succeed lands well
-/// under this (0.5–6 ms), while one with no possible match runs until stopped —
-/// pattern combinations grow as C(n,4), so a few thousand read-noise centroids
-/// never terminate on their own. tetra3 honors this to the millisecond.
-#[cfg(feature = "starsolve")]
-const SOLVE_TIMEOUT_MS: u64 = 10;
-
-/// How far the previous solution may be off when it seeds the next solve, as a
-/// cone radius in radians.
-///
-/// tetra3 gathers every catalog star within the field plus this margin, so on
-/// a deep database a generous margin is the whole cost of a locked solve: on a
-/// 3.3° field with a magnitude-14 database, 2° took 8 ms where 0.5° took 2 ms
-/// and a blind solve 2.5 ms. What the hint has to cover is the drift between
-/// two frames, which is a small part of a field unless the mount is slewing;
-/// a tenth of the field does that at any focal length, and a hint that misses
-/// costs only the blind solve tetra3 falls back to.
-#[cfg(feature = "starsolve")]
-fn hint_uncertainty_rad(fov_rad: f32) -> f32 {
-    const FRACTION_OF_FOV: f32 = 0.1;
-    let (min, max) = (0.05_f32.to_radians(), 2.0_f32.to_radians());
-    if fov_rad.is_finite() {
-        (fov_rad * FRACTION_OF_FOV).clamp(min, max)
-    } else {
-        max
+        self.help_window(&ctx);
+        self.poll_recording();
     }
 }
 
 /// Set by the signal handler; the next UI pass turns it into a window close.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-/// One frame's work for the plate-solve worker: extract centroids, then solve
-/// them if a database is loaded.
-#[cfg(feature = "starsolve")]
-struct SolveJob {
-    mono: Arc<Vec<f32>>,
-    width: u32,
-    height: u32,
-    centroid_config: tetra3::CentroidExtractionConfig,
-    /// `None` when no database is loaded — the worker still extracts, so the
-    /// centroid overlay and star count keep working without a solver.
-    solve: Option<SolveParams>,
-    /// Focus measurement to run on this frame's centroids.
-    #[cfg(feature = "focus")]
-    focus: Option<focus::FocusConfig>,
-    /// Focuser `(position, moving)` when this frame was dispatched, so the
-    /// measurement comes back tagged with where the focuser was.
-    #[cfg(feature = "focus")]
-    focuser: Option<(i32, bool)>,
-}
 
 /// A solver database loading from disk on a worker thread.
 #[cfg(feature = "starsolve")]
@@ -6141,149 +5639,6 @@ struct SolverDbLoad {
     started: Instant,
     /// Fall back to the cached/bundled default database if this load fails.
     fallback: bool,
-}
-
-/// Solver inputs, snapshotted on the UI thread at dispatch time.
-#[cfg(feature = "starsolve")]
-struct SolveParams {
-    db: Arc<tetra3::SolverDatabase>,
-    fov_rad: f32,
-    fov_max_error: Option<f32>,
-    attitude_hint: Option<tetra3::Quaternion>,
-    camera_model: Option<tetra3::CameraModel>,
-}
-
-/// One frame's results. Centroids travel with their solve so
-/// `matched_centroid_indices` always indexes the centroids it was solved from.
-#[cfg(feature = "starsolve")]
-struct SolveOutput {
-    centroids: Vec<tetra3::Centroid>,
-    /// tetra3's reason when extraction failed (`centroids` is then empty).
-    extract_error: Option<String>,
-    /// PSF width tetra3 measured from the frame's bright stars.
-    psf_sigma_estimate: Option<f32>,
-    extract_ms: f32,
-    solve: Option<tetra3::SolveResult>,
-    /// Every centroid identified against the catalog, when the frame solved.
-    field_match: Option<starmatch::FieldMatch>,
-    #[cfg(feature = "focus")]
-    focus: Option<focus::FocusSample>,
-    #[cfg(feature = "focus")]
-    focuser: Option<(i32, bool)>,
-}
-
-/// Bring extraction settings into the range tetra3 accepts. The sliders
-/// already stay inside it; this covers settings read from a file. Limits that
-/// cannot be met are switched off rather than guessed at.
-#[cfg(feature = "starsolve")]
-fn sanitize_centroid_config(cfg: &mut tetra3::CentroidExtractionConfig) {
-    let def = tetra3::CentroidExtractionConfig::default();
-    if !cfg.sigma_threshold.is_finite() || cfg.sigma_threshold <= 0.0 {
-        cfg.sigma_threshold = def.sigma_threshold;
-    }
-    if !cfg.psf_sigma.is_finite() || cfg.psf_sigma <= 0.0 || cfg.psf_sigma > 10.0 {
-        cfg.psf_sigma = def.psf_sigma;
-    }
-    cfg.bg_block_size = cfg.bg_block_size.max(1);
-    if cfg.max_elongation.is_some_and(|v| v.is_nan() || v < 1.0) {
-        cfg.max_elongation = None;
-    }
-}
-
-/// Long-lived worker running extraction and solving off the UI thread. One
-/// thread for the life of the app rather than one per frame: at full sensor
-/// resolution a single job is ~100 ms of work, and the UI must stay responsive
-/// throughout.
-#[cfg(feature = "starsolve")]
-fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
-    let (job_tx, job_rx) = bounded::<SolveJob>(1);
-    let (out_tx, out_rx) = bounded::<SolveOutput>(1);
-    thread::spawn(move || {
-        // Keeps the extractor's full-frame working buffers between frames
-        // instead of allocating and first-touching them per job.
-        let mut extractor = tetra3::CentroidExtractor::new();
-        // Ends when the app drops the job sender.
-        while let Ok(job) = job_rx.recv() {
-            let t0 = Instant::now();
-            // `detection_binning` stays at tetra3's automatic choice: detect on
-            // the 2×2-binned frame once the PSF is wide enough to lose nothing.
-            let (centroids, extract_error, psf_sigma_estimate) =
-                match extractor.extract_from_raw(&job.mono, job.width, job.height, &job.centroid_config) {
-                    Ok(r) => (r.centroids, None, r.psf_sigma_estimate),
-                    Err(e) => (Vec::new(), Some(e.to_string()), None),
-                };
-            let extract_ms = t0.elapsed().as_secs_f32() * 1000.0;
-
-            // Focus figures ride on the same frame and centroids. A few
-            // thousand pixels of arithmetic; nothing next to extraction.
-            #[cfg(feature = "focus")]
-            let focus = job.focus.as_ref().map(|cfg| {
-                let stars: Vec<focus::Star> = centroids
-                    .iter()
-                    .map(|c| focus::Star {
-                        x: c.x,
-                        y: c.y,
-                        mass: c.mass.unwrap_or(0.0),
-                        // The overlay ellipse axes are 3σ; undo that for the
-                        // window size. The ratio is scale-free.
-                        sigma: c.shape.map(|m| overlays::cov_to_ellipse(m).0 / 3.0),
-                        elongation: c.shape.map(|m| {
-                            let (a, b, _) = overlays::cov_to_ellipse(m);
-                            if b > 0.0 { a / b } else { f32::INFINITY }
-                        }),
-                    })
-                    .collect();
-                focus::measure(&job.mono, job.width, job.height, &stars, cfg)
-            });
-
-            let solve = job.solve.map(|p| {
-                let mut cfg = tetra3::SolveConfig::new(p.fov_rad, job.width, job.height);
-                cfg.fov_max_error_rad = p.fov_max_error;
-                // Live tracking: a solve that cannot finish in a few ms is not
-                // worth finishing — the next frame is along shortly. Bounds the
-                // pathological case (thousands of read-noise centroids never
-                // matching, which otherwise burns a full core on every frame)
-                // without capping the centroid count real solves depend on.
-                cfg.solve_timeout_ms = Some(SOLVE_TIMEOUT_MS);
-                if let Some(cam) = p.camera_model {
-                    cfg.camera_model = cam;
-                }
-                if let Some(q) = p.attitude_hint {
-                    cfg.attitude_hint = Some(q);
-                    cfg.hint_uncertainty_rad = hint_uncertainty_rad(p.fov_rad);
-                }
-                let result = p.db.solve_from_centroids(&centroids, &cfg);
-                // The solver only compares its brightest few centroids with
-                // the catalog; identify the rest through the solution.
-                let field = result
-                    .as_ref()
-                    .ok()
-                    .map(|sol| starmatch::match_field(&centroids, sol, &p.db));
-                (result, field)
-            });
-            let (solve, field_match) = match solve {
-                Some((result, field)) => (Some(result), field),
-                None => (None, None),
-            };
-
-            let out = SolveOutput {
-                centroids,
-                extract_error,
-                psf_sigma_estimate,
-                extract_ms,
-                solve,
-                field_match,
-                #[cfg(feature = "focus")]
-                focus,
-                #[cfg(feature = "focus")]
-                focuser: job.focuser,
-            };
-            if out_tx.send(out).is_err() {
-                break;
-            }
-        }
-    });
-    (job_tx, out_rx)
 }
 
 #[cfg(has_focuser)]
@@ -6311,7 +5666,13 @@ impl ViewerApp {
         #[cfg(feature = "focus")]
         {
             let (p, m) = (f.position, f.moving);
-            self.autofocus_telemetry(p, m);
+            if self.autofocus.as_ref().is_some_and(|af| af.is_running())
+                && (!self.solve_enabled || !self.live_focus_stream())
+            {
+                self.abort_autofocus();
+            } else {
+                self.autofocus_telemetry(p, m);
+            }
         }
     }
 
@@ -6412,7 +5773,22 @@ impl ViewerApp {
     }
 
     #[cfg(feature = "focus")]
+    fn live_focus_stream(&self) -> bool {
+        if !self.capture_running || !self.capture_state.streaming() {
+            return false;
+        }
+        let Some(last) = self.frame_times.last() else { return false };
+        // Allow long exposures and slow readout, but stop a stalled camera.
+        let timeout = (3.0 * self.capture_state.exposure_seconds() + 5.0).max(10.0);
+        last.elapsed().as_secs_f64() <= timeout
+    }
+
+    #[cfg(feature = "focus")]
     fn start_autofocus(&mut self) {
+        if !self.live_focus_stream() {
+            self.add_log(LogEntry::warn("Autofocus needs live camera frames".into()));
+            return;
+        }
         let Some(f) = self.focuser.as_ref() else { return };
         if !self.solve_enabled {
             self.add_log(LogEntry::warn("Autofocus needs Solve enabled (Plate Solve tab)".into()));
@@ -6447,7 +5823,7 @@ impl ViewerApp {
         let pal = self.pal();
         let mut action: Option<FocuserUiAction> = None;
         section(ui, "Focuser", &pal, |ui| {
-            let label_w = 65.0;
+            let label_w = 64.0;
             match self.focuser.as_mut() {
                 None => {
                     #[cfg(feature = "eaf")]
@@ -6559,69 +5935,6 @@ impl ViewerApp {
 }
 
 impl ViewerApp {
-    /// Hand this frame to the solve worker, unless it is still busy with the
-    /// previous one — in which case this frame is skipped rather than queued, so
-    /// the pipeline always works on recent data instead of falling behind.
-    #[cfg(feature = "starsolve")]
-    fn maybe_dispatch_solve(&mut self, mono: &Pixels, w: u32, h: u32, bit_depth: u8) {
-        if self.solve_busy {
-            return;
-        }
-        // The worker needs owned `f32`. A U16 frame is widened here, after the
-        // busy check so a skipped frame costs nothing, and gets its own Arc so
-        // it never pins the pooled u16 buffer.
-        let mono = mono.to_f32_arc();
-
-        // Solver inputs, if a database is loaded. Without one the worker still
-        // extracts, so centroid overlays keep working.
-        let solve = self.solver_db.as_ref().map(|db| {
-            // Use previous solve's FOV if available, otherwise user estimate
-            let prev_solution = self.last_solve.as_ref().and_then(|s| s.as_ref().ok());
-            let prev_locked = prev_solution.is_some();
-            SolveParams {
-                db: db.clone(),
-                fov_rad: prev_solution
-                    .map(|s| s.fov_rad)
-                    .unwrap_or_else(|| self.fov_estimate_deg.to_radians()),
-                // Wide FOV tolerance for initial solve, tight once we have a lock
-                fov_max_error: Some(if prev_locked { 2.0_f32 } else { 10.0_f32 }.to_radians()),
-                // Seed tracking-mode solve with previous attitude when locked.
-                attitude_hint: prev_solution.map(|s| s.qicrs2cam),
-                camera_model: self.camera_model.clone(),
-            }
-        });
-
-        // Focus: stars whose peak reaches ~95% of full scale are treated as
-        // clipped. Judged on the frame the worker sees, so a background-
-        // subtracted frame is slightly lenient; the cores it lets through
-        // are already flat and drop out on the elongation cut or read wide.
-        #[cfg(feature = "focus")]
-        let focus_cfg = focus::FocusConfig {
-            saturation: Some(0.95 * ((1u64 << bit_depth) - 1) as f32),
-            roi: if self.focus_use_roi { self.image_viewer.roi_rect } else { None },
-            ..Default::default()
-        };
-        #[cfg(not(feature = "focus"))]
-        let _ = bit_depth;
-
-        let job = SolveJob {
-            mono,
-            width: w,
-            height: h,
-            centroid_config: self.centroid_config.clone(),
-            solve,
-            #[cfg(feature = "focus")]
-            focus: Some(focus_cfg),
-            #[cfg(feature = "focus")]
-            focuser: self.focuser_snapshot(),
-        };
-        if self.solve_tx.try_send(job).is_ok() {
-            self.solve_busy = true;
-        }
-    }
-
-
-
     /// The Connect window: every backend's discovered devices plus inline
     /// address entry for addressed backends (GigE by IP, INDI server), all
     /// grouped under one roof so the Source menu and side panel stay small.
@@ -6728,6 +6041,8 @@ impl ViewerApp {
     }
 
     fn show_zoom_window(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "starsolve")]
+        let draw_overlays = !self.overlays_hidden && self.analysis_matches_frame();
         let roi = match self.image_viewer.roi_rect {
             Some(r) => r,
             None => return,
@@ -6757,46 +6072,7 @@ impl ViewerApp {
         if self.zoom_key != Some(key) || self.zoom_texture.is_none() {
             self.zoom_key = Some(key);
 
-            // Build zoomed RGBA from the ROI sub-region
-            let npix = roi_w * roi_h;
-            self.zoom_rgba.resize(npix * 4, 255);
-
-            let range = self.display_params.scale_max - self.display_params.scale_min;
-            let inv_range = if range > 0.0 { 1.0 / range } else { 1.0 };
-            let inv_gamma = if self.display_params.gamma != 0.0 { 1.0 / self.display_params.gamma } else { 1.0 };
-            let apply_gamma = (self.display_params.gamma - 1.0).abs() > 1e-4;
-            let asinh_alpha = self.display_params.gamma;
-            // Mirrors the pivoted asinh in ImageViewer::update_rgba.
-            let (asinh_o, asinh_lo, asinh_norm): (f32, f32, f32) = if matches!(self.display_params.transfer, imageview::TransferFn::Asinh) {
-                let o = ((self.display_params.asinh_offset - self.display_params.scale_min) * inv_range).clamp(0.0, 1.0);
-                let lo = (-asinh_alpha * o).asinh();
-                let hi = (asinh_alpha * (1.0 - o)).asinh();
-                let norm = if hi > lo { 1.0 / (hi - lo) } else { 1.0 };
-                (o, lo, norm)
-            } else { (0.0, 0.0, 1.0) };
-
-            for ry in 0..roi_h {
-                for rx in 0..roi_w {
-                    let src_idx = ((y0 as usize + ry) * frame.width as usize) + (x0 as usize + rx);
-                    let val = frame.mono.value_at(src_idx).unwrap_or(0.0);
-                    let mut t = ((val - self.display_params.scale_min) * inv_range).clamp(0.0, 1.0);
-                    match self.display_params.transfer {
-                        imageview::TransferFn::Linear => { if apply_gamma { t = t.powf(inv_gamma); } }
-                        imageview::TransferFn::Asinh => { t = (((asinh_alpha * (t - asinh_o)).asinh() - asinh_lo) * asinh_norm).clamp(0.0, 1.0); }
-                    }
-                    let rgb = self.colormap.lookup(t);
-                    let off = (ry * roi_w + rx) * 4;
-                    self.zoom_rgba[off] = rgb[0];
-                    self.zoom_rgba[off + 1] = rgb[1];
-                    self.zoom_rgba[off + 2] = rgb[2];
-                    self.zoom_rgba[off + 3] = 255;
-                }
-            }
-
-            let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                [roi_w, roi_h],
-                &self.zoom_rgba,
-            );
+            let color_image = imageview::shade_roi(&frame.mono, frame.width, roi, &self.display_params, &self.colormap);
             match &mut self.zoom_texture {
                 Some(tex) => tex.set(color_image, egui::TextureOptions::NEAREST),
                 None => {
@@ -6823,11 +6099,8 @@ impl ViewerApp {
 
         let title = format!("Zoom  ({},{})–({},{})  {}×{}", x0, y0, x1, y1, roi_w, roi_h);
         let mut open = true;
-        let overlay_items = if self.overlays_hidden { Vec::new() } else { self.overlay_items.clone() };
-        let img_w = frame.width as f32;
-        let img_h = frame.height as f32;
-        let img_cx = img_w / 2.0;
-        let img_cy = img_h / 2.0;
+        #[cfg(feature = "starsolve")]
+        let pal = self.pal();
 
         egui::Window::new(title)
             .open(&mut open)
@@ -6843,6 +6116,7 @@ impl ViewerApp {
                         (avail.x, avail.x / aspect)
                     };
                     let image = egui::Image::new(tex)
+                        .sense(egui::Sense::click())
                         .fit_to_exact_size(egui::vec2(w, h))
                         .texture_options(egui::TextureOptions::NEAREST);
                     let resp = ui.add(image);
@@ -6852,21 +6126,17 @@ impl ViewerApp {
                     let scale_x = w / roi_w as f32;
                     let scale_y = h / roi_h as f32;
 
-                    let to_screen = |ox: f32, oy: f32| -> egui::Pos2 {
-                        // ox, oy are image-center origin
-                        let px = ox + img_cx - x0 as f32;
-                        let py = oy + img_cy - y0 as f32;
-                        egui::Pos2::new(
-                            img_rect.min.x + px * scale_x,
-                            img_rect.min.y + py * scale_y,
-                        )
-                    };
-
-                    let max_mass = overlay_items.iter().filter_map(|item| {
-                        if let overlays::OverlayItem::Centroid { mass, .. } = item { Some(*mass) } else { None }
-                    }).fold(0.0_f32, f32::max);
-
-                    overlays::draw_overlays(ui.painter(), &overlay_items, to_screen, scale_x, max_mass, 2.0, &self.display_params.overlay_colors);
+                    #[cfg(feature = "starsolve")]
+                    if draw_overlays {
+                        let center=img_rect.min+egui::vec2(
+                            (frame.width as f32*0.5-x0 as f32)*scale_x,
+                            (frame.height as f32*0.5-y0 as f32)*scale_y);
+                        self.overlays.draw(ui, overlays::View {
+                            response:&resp, center, scale:scale_x, size:[frame.width,frame.height],
+                            pal:&pal, night:self.ui_theme==widgets::UiTheme::Night,
+                            solution:self.last_solve.as_ref().and_then(|r|r.as_ref().ok()),
+                        });
+                    }
 
                     // Pixel info on hover
                     if let Some(pos) = resp.hover_pos() {
@@ -6874,8 +6144,8 @@ impl ViewerApp {
                         let ry = (pos.y - img_rect.min.y) / scale_y;
                         let px = (x0 as f32 + rx) as u32;
                         let py = (y0 as f32 + ry) as u32;
-                        if px < img_w as u32 && py < img_h as u32 {
-                            let idx = (py * img_w as u32 + px) as usize;
+                        if px < frame.width && py < frame.height {
+                            let idx = (py * frame.width + px) as usize;
                             if let Some(val) = frame.mono.value_at(idx) {
                                 self.cursor_pixel = Some((px, py));
                                 self.cursor_value = Some(val);
@@ -6894,13 +6164,16 @@ impl ViewerApp {
 
 // ── Sim capture ─────────────────────────────────────────────────────────────
 
-fn start_fits_capture(tx: Sender<FrameData>, stop_rx: Receiver<()>, mut source: fits_source::FitsSource, target_fps: Arc<AtomicU32>, playback: Arc<FitsPlayback>) {
+fn start_fits_capture(tx: FrameSender, stop_rx: Receiver<()>, mut source: fits_source::FitsSource, target_fps: Arc<AtomicU32>, playback: Arc<FitsPlayback>) {
     let bit_depth = source.bit_depth;
     thread::spawn(move || {
+        // Each cached frame shares the source pixels. Cap the extra histogram
+        // storage at ~12 MiB, even for a long recording of tiny images.
+        let mut frames = vec![None; source.num_frames().min(256)];
+        let mut deadline = Instant::now();
         loop {
             let fps = target_fps.load(Ordering::Relaxed).max(1);
             let frame_interval = std::time::Duration::from_secs_f64(1.0 / fps as f64);
-            let t0 = Instant::now();
             match stop_rx.try_recv() {
                 Ok(()) | Err(crossbeam_channel::TryRecvError::Disconnected) => break,
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
@@ -6910,16 +6183,30 @@ fn start_fits_capture(tx: Sender<FrameData>, stop_rx: Receiver<()>, mut source: 
             let seek = playback.seek.swap(-1, Ordering::Relaxed);
             if seek >= 0 {
                 source.seek(seek as usize);
+                deadline = Instant::now();
             } else if playback.paused.load(Ordering::Relaxed) {
                 thread::sleep(std::time::Duration::from_millis(15));
+                deadline = Instant::now();
                 continue;
             }
-            playback.pos.store(source.position(), Ordering::Relaxed);
+            let index = source.position();
             let mono = source.next_frame();
-            let frame_data = FrameData::from_pixels(mono, source.width, source.height, bit_depth);
-            if tx.try_send(frame_data).is_err() && tx.is_empty() { break; }
-            let elapsed = t0.elapsed();
-            if elapsed < frame_interval { thread::sleep(frame_interval - elapsed); }
+            let build = || FrameData::from_pixels(mono, source.width, source.height, bit_depth);
+            let mut frame_data = match frames.get_mut(index) {
+                Some(slot) => slot.get_or_insert_with(build).clone(),
+                None => build(),
+            };
+            frame_data.fits_index = Some(index);
+            if matches!(tx.deliver(frame_data), Err(crossbeam_channel::TrySendError::Disconnected(_))) { break; }
+            // Use absolute deadlines so scheduler slippage does not accumulate.
+            // After a stall, resume at the current frame without a catch-up burst.
+            deadline += frame_interval;
+            let now = Instant::now();
+            if deadline <= now {
+                deadline = now;
+            } else if !matches!(stop_rx.recv_timeout(deadline - now), Err(crossbeam_channel::RecvTimeoutError::Timeout)) {
+                break;
+            }
         }
     });
 }
@@ -6984,6 +6271,18 @@ fn menu_radio(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
 }
 
 fn snap_floor(v: f32, step: f32) -> f32 { (v / step).floor() * step }
+
+/// Scale handles can expand the plot far beyond the fitted data. Space ticks
+/// across the actual viewport to keep the grid small even on flat frames.
+fn hist_grid_steps(input: egui_plot::GridInput) -> [f64; 3] {
+    let (left, right) = input.bounds;
+    let raw = ((right - left) / 4.0).max(1e-6);
+    let mag = 10f64.powf(raw.log10().floor());
+    let norm = raw / mag;
+    let nice = if norm < 1.5 { 1.0 } else if norm < 3.0 { 2.0 } else if norm < 7.0 { 5.0 } else { 10.0 };
+    let step = nice * mag;
+    [step, step * 5.0, step * 10.0]
+}
 
 /// Curve points, one per drawn bin, for the histogram bins overlapping `[lo, hi]`.
 ///
@@ -7157,6 +6456,7 @@ mod centroid_config_tests {
         let mut cfg = tetra3::CentroidExtractionConfig {
             sigma_threshold: 0.0,
             psf_sigma: 25.0,
+            gain_e_per_adu: Some(-1.),
             bg_block_size: 0,
             max_elongation: Some(0.7),
             ..Default::default()
@@ -7166,6 +6466,7 @@ mod centroid_config_tests {
         assert!(cfg.psf_sigma > 0.0 && cfg.psf_sigma <= 10.0);
         assert!(cfg.bg_block_size >= 1);
         assert_eq!(cfg.max_elongation, None);
+        assert_eq!(cfg.gain_e_per_adu, None);
     }
 
     #[test]
@@ -7193,6 +6494,8 @@ mod centroid_config_tests {
         let def = tetra3::CentroidExtractionConfig::default();
         assert_eq!(cfg.snr_threshold, def.sigma_threshold);
         assert_eq!(cfg.psf_sigma, def.psf_sigma);
+        assert!(!cfg.fit_psf);
+        assert_eq!(cfg.gain_e_per_adu, None);
         assert_eq!(cfg.bg_block_size, def.bg_block_size);
         assert_eq!((cfg.max_pixels, cfg.max_centroids, cfg.max_elongation), (2000, Some(40), Some(2.5)));
         // `tracking_mode` is a retired key: ignored, not an error.
@@ -7202,7 +6505,7 @@ mod centroid_config_tests {
     /// The hint cone follows the field of view, within fixed bounds.
     #[test]
     fn hint_uncertainty_scales_with_fov() {
-        let deg = |fov: f32| super::hint_uncertainty_rad(fov.to_radians()).to_degrees();
+        let deg = |fov: f32| super::solver::hint_uncertainty_rad(fov.to_radians()).to_degrees();
         assert!((deg(3.33) - 0.333).abs() < 1e-3);
         assert!((deg(10.0) - 1.0).abs() < 1e-3);
         assert!((deg(0.2) - 0.05).abs() < 1e-4, "floor");

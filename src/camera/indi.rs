@@ -224,7 +224,7 @@ struct SharedState {
 pub fn start_client(
     host: &str,
     port: u16,
-    frame_tx: Sender<crate::FrameData>,
+    frame_tx: crate::FrameSender,
     log_tx: Sender<crate::LogEntry>,
 ) -> Result<IndiHandle> {
     let stream = TcpStream::connect((host, port))
@@ -403,7 +403,7 @@ struct RawChild {
 fn reader_loop(
     stream: TcpStream,
     server_addr: String,
-    frame_tx: Sender<crate::FrameData>,
+    frame_tx: crate::FrameSender,
     props_slot: Arc<Mutex<Option<Vec<IndiProperty>>>>,
     cmd_tx: Sender<IndiCmd>,
     shared: Arc<SharedState>,
@@ -530,7 +530,7 @@ fn handle_element(
     children: Vec<RawChild>,
     store: &mut HashMap<(String, String), IndiProperty>,
     server_addr: &str,
-    frame_tx: &Sender<crate::FrameData>,
+    frame_tx: &crate::FrameSender,
     props_slot: &Mutex<Option<Vec<IndiProperty>>>,
     cmd_tx: &Sender<IndiCmd>,
     shared: &SharedState,
@@ -665,7 +665,7 @@ fn push_snapshot(
 fn handle_blob(
     child: &RawChild,
     server_addr: &str,
-    frame_tx: &Sender<crate::FrameData>,
+    frame_tx: &crate::FrameSender,
     cmd_tx: &Sender<IndiCmd>,
     shared: &SharedState,
     log_tx: &Sender<crate::LogEntry>,
@@ -687,7 +687,7 @@ fn handle_blob(
     };
     match result {
         Ok(frame) => {
-            let _ = frame_tx.try_send(frame);
+            let _ = frame_tx.deliver(frame);
         }
         Err(e) => {
             let _ = log_tx.try_send(crate::LogEntry::error(format!("INDI BLOB decode: {e}")));
@@ -908,7 +908,7 @@ mod tests {
 
         let (frame_tx, frame_rx) = bounded(4);
         let (log_tx, _log_rx) = bounded(64);
-        let mut handle = start_client("127.0.0.1", port, frame_tx, log_tx).unwrap();
+        let mut handle = start_client("127.0.0.1", port, frame_tx.into(), log_tx).unwrap();
 
         // Property snapshots: wait until both definitions have arrived.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -995,7 +995,7 @@ mod tests {
 
         let (frame_tx, frame_rx) = bounded(4);
         let (log_tx, _log_rx) = bounded(64);
-        let mut handle = start_client("127.0.0.1", port, frame_tx, log_tx).unwrap();
+        let mut handle = start_client("127.0.0.1", port, frame_tx.into(), log_tx).unwrap();
 
         // Give the reader a moment to process switchProtocol, then opt in.
         std::thread::sleep(Duration::from_millis(200));
@@ -1032,7 +1032,7 @@ mod tests {
 
         let (frame_tx, frame_rx) = bounded(8);
         let (log_tx, log_rx) = bounded(1024);
-        let mut handle = start_client(&host, port, frame_tx, log_tx).expect("connect");
+        let mut handle = start_client(&host, port, frame_tx.into(), log_tx).expect("connect");
 
         let dump_logs = |log_rx: &Receiver<crate::LogEntry>| {
             while let Ok(e) = log_rx.try_recv() {

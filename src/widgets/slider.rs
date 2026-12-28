@@ -30,9 +30,9 @@ fn slider_core(
             // No value text — fill available width
             avail.max(40.0)
         } else {
-            avail.clamp(60.0, 150.0) - 50.0
+            (avail - super::VALUE_W - ui.spacing().item_spacing.x).clamp(40.0, 160.0)
         };
-        let handle_r = 7.0;
+        let handle_r = 5.0;
         let height = CONTROL_H;
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(desired_width, height),
@@ -79,7 +79,7 @@ fn slider_core(
 
         let painter = ui.painter_at(rect);
         let track_y = rect.center().y;
-        let track_h = 4.0;
+        let track_h = 3.0;
         let track_rect = egui::Rect::from_min_max(
             egui::pos2(track_left, track_y - track_h / 2.0),
             egui::pos2(track_right, track_y + track_h / 2.0),
@@ -116,7 +116,7 @@ fn slider_core(
                 "1" => format!("{:.1}", *value),
                 _ => format!("{:.2}", *value),
             };
-            ui.label(egui::RichText::new(display).monospace().size(12.0));
+            ui.add_sized([super::VALUE_W, CONTROL_H], egui::Label::new(egui::RichText::new(display).monospace().size(12.0)));
         }
         response
     })

@@ -93,7 +93,7 @@ impl WcsKeys {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -139,7 +139,7 @@ mod tests {
     /// A pinhole solution with the given roll, parity, and optical-center
     /// offset, built the way tetra3 builds its CD matrix from (θ, scale, parity).
     #[cfg(feature = "starsolve")]
-    fn synthetic_solution(w: u32, h: u32, parity_flip: bool, theta: f64, crpix: [f64; 2]) -> tetra3::Solution {
+    pub(crate) fn synthetic_solution(w: u32, h: u32, parity_flip: bool, theta: f64, crpix: [f64; 2]) -> tetra3::Solution {
         let fov_rad = 8.0_f64.to_radians();
         let mut camera_model = tetra3::CameraModel::from_fov(fov_rad, w, h);
         camera_model.parity_flip = parity_flip;

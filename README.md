@@ -123,7 +123,7 @@ is a headless version of the same pipeline with per-packet counters.
 - **Histogram:** live, with draggable min/max scale lines, optional log-y, and
   per-channel R/G/B curves for color sensors streaming RAW.
 - **Background subtraction:** percentile-based temporal background for
-  multi-frame FITS.
+  multi-frame FITS. Switching sources clears the background and turns subtraction off.
 - **Zoom and pan:** scroll or pinch over the image to zoom at the cursor,
   drag to pan, double-click to fit. The toolbar shows the scale (100% is one
   image pixel per screen pixel) with `−` / `+` / Fit / 1:1 buttons.
@@ -172,15 +172,28 @@ carry the focuser position and the best value shows where it was reached.
 Focus measurement rides on the plate-solve worker, so it needs **Solve**
 enabled in the Plate Solve tab; a star database is not required.
 
+Autofocus requires a connected focuser, **Solve** enabled, and recent live
+camera frames. FITS playback supports focus measurements only. Pausing,
+changing sources, disabling **Solve**, or losing the stream aborts a sweep
+and requests a return to the starting position. The stream timeout is the
+greater of 10 seconds and three exposure durations plus 5 seconds.
+
 ## Recording
 
 **File ▸ Start Recording** (or the ● button in the toolbar) streams incoming
-frames to `~/Documents/AstroViewer/astroviewer-YYYYMMDD-HHMMSS.fits`. RAW
-color frames record the `BAYERPAT` keyword so calibration software can
+frames to `~/Documents/AstroViewer/astroviewer-YYYYMMDD-HHMMSS.fits`.
+If a name is already taken, the viewer adds `-1`, `-2`, and so on.
+
+The recorder receives decoded frames before the display skips frames. If the
+writer queue fills, the capture thread waits for space. Slow storage can still
+lead to losses at the camera or network receiver. The recording counter tracks
+frames written to the buffered file. Stop waits for the final disk flush.
+
+RAW color frames record the `BAYERPAT` keyword so calibration software can
 demosaic them later. With `starsolve` built in and a solve locked, each frame
 also carries a standard TAN WCS (`CTYPE`, `CRPIX`, `CRVAL`, `CD` matrix,
 `RADESYS`) derived from the latest solve, so the file opens on the sky in
-astropy, DS9, PixInsight and the like. Frames recorded before the first lock,
+astropy, DS9, PixInsight and the like. Frames recorded before the first lock on the current source,
 or after a size change the solve has not caught up with, are written without it.
 
 ## Odds and ends

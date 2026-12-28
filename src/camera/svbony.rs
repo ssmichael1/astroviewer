@@ -29,7 +29,7 @@ pub fn enumerate() -> Vec<CameraInfo> {
 /// and return a handle with control metadata and command channel.
 pub fn start_camera(
     info: &CameraInfo,
-    frame_tx: Sender<crate::FrameData>,
+    frame_tx: crate::FrameSender,
     log_tx: Sender<crate::LogEntry>,
 ) -> anyhow::Result<CameraHandle> {
     let cam = Camera::open(info.camera_id)?;
@@ -119,7 +119,7 @@ pub fn start_camera(
 fn capture_loop(
     cam: Camera,
     cam_name: &str,
-    frame_tx: Sender<crate::FrameData>,
+    frame_tx: crate::FrameSender,
     cmd_rx: Receiver<CameraCmd>,
     log_tx: Sender<crate::LogEntry>,
     bit_depth: u8,
@@ -171,7 +171,7 @@ fn capture_loop(
                     img
                 };
                 let frame_data = crate::process_image(img, bit_depth);
-                if frame_tx.try_send(frame_data).is_err() && frame_tx.is_empty() {
+                if matches!(frame_tx.deliver(frame_data), Err(crossbeam_channel::TrySendError::Disconnected(_))) {
                     let _ = cam.stop_capture();
                     return;
                 }

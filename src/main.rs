@@ -19,11 +19,17 @@ mod overlays;
 mod pixels;
 mod sources;
 #[cfg(feature = "starsolve")]
+mod solver;
+#[cfg(feature = "starsolve")]
 mod starmatch;
 mod wcs;
 mod widgets;
 
 mod camera;
+mod frame;
+mod recording;
+#[cfg(all(test, feature = "focus", has_focuser))]
+mod session_tests;
 
 #[cfg(feature = "gev")]
 mod gige;
@@ -38,72 +44,17 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize
 use std::thread;
 use std::time::Instant;
 
+use camera::CaptureState;
+use frame::{FrameData, FrameSender};
 use colormaps::{Colormap, ColormapKind};
 use histogram::compute_histogram_and_stats;
 use imageview::{DisplayParams, ImageViewer};
 use pixels::Pixels;
 use sources::CameraSource;
+#[cfg(feature = "starsolve")]
+use solver::{sanitize_centroid_config, spawn_solve_worker, SolveJob, SolveOutput};
 
 // ── Data types ──────────────────────────────────────────────────────────────
-
-struct FrameData {
-    /// Shared so the plate-solve worker and the recorder can hold the pixels
-    /// without copying them — at full sensor resolution this buffer is ~100 MB.
-    /// Mutate via `Arc::make_mut`, which is free while the frame is still
-    /// uniquely owned (i.e. before it is handed to either).
-    mono: Pixels,
-    width: u32,
-    height: u32,
-    hist: histogram::Histogram,
-    /// Per-channel R/G/B histograms of the raw CFA mosaic, present only for
-    /// color sensors streaming RAW with the pattern intact. Binned identically
-    /// to `hist` so the curves overlay directly.
-    channel_hists: Option<[histogram::Histogram; 3]>,
-    /// Bayer pattern name ("RGGB", …) when the pixel data itself still carries
-    /// an intact mosaic — i.e. a color sensor with no hardware or superpixel
-    /// binning applied. Recorded as the FITS BAYERPAT keyword so calibration
-    /// software can auto-demosaic.
-    cfa: Option<&'static str>,
-    mean: f32,
-    stddev: f32,
-    bit_depth: u8,
-}
-
-impl FrameData {
-    /// Build a frame from raw mono `f32` pixels, computing the histogram and
-    /// stats. Used by float sources (float FITS, computed luma) and by anything
-    /// that has been background-subtracted.
-    #[cfg(any(feature = "svbony", feature = "toupcam"))] // RGB→luma frames from the USB SDKs
-    fn new(mono: Vec<f32>, width: u32, height: u32, bit_depth: u8) -> Self {
-        let range_max = ((1u64 << bit_depth) - 1) as f32;
-        // Single fused pass over the pixels for histogram + mean + stddev; the
-        // range is fixed (0..bit-depth max), not data-derived.
-        let (hist, mean, stddev) = compute_histogram_and_stats(&mono, histogram::NUM_BINS, 0.0, range_max);
-        FrameData { mono: Pixels::F32(Arc::new(mono)), width, height, hist, channel_hists: None, cfa: None, mean, stddev, bit_depth }
-    }
-
-    /// Build a frame from native `u16` pixels — integer camera sources (GigE /
-    /// INDI) stay `u16` through histogram, stats and colormap with no widening
-    /// copy. The stats run directly on the `u16` slice and are identical to the
-    /// f32 path (see `histogram::HistPixel`).
-    #[allow(dead_code)] // only feature-gated integer sources build u16 frames
-    fn new_u16(mono: Vec<u16>, width: u32, height: u32, bit_depth: u8) -> Self {
-        let range_max = ((1u64 << bit_depth) - 1) as f32;
-        let (hist, mean, stddev) = compute_histogram_and_stats(&mono, histogram::NUM_BINS, 0.0, range_max);
-        FrameData { mono: Pixels::U16(Arc::new(mono)), width, height, hist, channel_hists: None, cfa: None, mean, stddev, bit_depth }
-    }
-
-    /// Build a frame around an already-shared pixel buffer. FITS playback hands
-    /// out the same `Arc` every loop, so a frame costs one stats pass and no copy.
-    fn from_pixels(mono: Pixels, width: u32, height: u32, bit_depth: u8) -> Self {
-        let range_max = ((1u64 << bit_depth) - 1) as f32;
-        let (hist, mean, stddev) = match &mono {
-            Pixels::U16(v) => compute_histogram_and_stats(v.as_slice(), histogram::NUM_BINS, 0.0, range_max),
-            Pixels::F32(v) => compute_histogram_and_stats(v.as_slice(), histogram::NUM_BINS, 0.0, range_max),
-        };
-        FrameData { mono, width, height, hist, channel_hists: None, cfa: None, mean, stddev, bit_depth }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScaleMode { Full, Auto, ZScale, Manual }
@@ -162,40 +113,6 @@ impl FitsPlayback {
     fn new() -> Self {
         Self { paused: AtomicBool::new(false), seek: AtomicI64::new(-1), pos: AtomicUsize::new(0) }
     }
-}
-
-enum CaptureState {
-    Fits { _stop_tx: Sender<()> },
-    #[cfg(feature = "svbony")]
-    SVBony {
-        handle: camera::svbony::CameraHandle,
-        control_values: Vec<(svbony::ControlType, i64, bool)>,
-    },
-    #[cfg(feature = "gev")]
-    Gev {
-        handle: camera::gev::GevHandle,
-        controls: Vec<camera::gev::GevControl>,
-    },
-    #[cfg(feature = "toupcam")]
-    Toupcam {
-        // Boxed: the handle (device info, full model description) and the
-        // control mirror are much larger than the other variants.
-        handle: Box<camera::toupcam::ToupHandle>,
-        controls: Box<camera::toupcam::ToupControls>,
-    },
-    #[cfg(feature = "indi")]
-    Indi {
-        handle: camera::indi::IndiHandle,
-        /// Latest property snapshot from the reader thread.
-        props: Vec<camera::indi::IndiProperty>,
-        /// Selected INDI device (a server can host several drivers).
-        device: String,
-        /// Exposure used by the Single/Live capture buttons, in seconds.
-        exposure_s: f64,
-        /// Whether the live re-trigger loop is on.
-        live: bool,
-    },
-    Stopped,
 }
 
 #[cfg(feature = "starsolve")]
@@ -345,36 +262,6 @@ impl UiConfig {
     }
 }
 
-// ── Recording ───────────────────────────────────────────────────────────────
-
-enum RecordMsg {
-    Frame {
-        /// Shared with the live frame rather than copied; see [`FrameData::mono`].
-        /// Carries the frame's native type so an integer frame writes as
-        /// unsigned-16 with no f32 detour.
-        mono: Pixels,
-        width: u32,
-        height: u32,
-        date_obs: String,
-        exptime_s: f64,
-        /// Bayer pattern of the pixel data, when it carries an intact mosaic.
-        cfa: Option<&'static str>,
-        /// Camera gain setting, in the camera's native units.
-        gain: Option<f64>,
-        /// Black level / bias offset setting, ADU.
-        offset: Option<f64>,
-        /// Sensor temperature, °C.
-        ccd_temp: Option<f64>,
-        /// Sky mapping from the last plate solve, when one is locked.
-        wcs: Option<wcs::WcsKeys>,
-        /// Sensor ADC depth, written as BITDEPTH so playback scales the
-        /// file the way the live view did.
-        bit_depth: u8,
-        /// Cooler setpoint, °C (only when the cooler is on).
-        set_temp: Option<f64>,
-    },
-    Stop,
-}
 
 // ── Log ─────────────────────────────────────────────────────────────────────
 
@@ -452,7 +339,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogTabLayer {
 type FitsLoadResult = Result<(std::path::PathBuf, fits_source::FitsSource), String>;
 
 struct ViewerApp {
-    frame_tx: Sender<FrameData>,
+    frame_tx: FrameSender,
     frame_rx: Receiver<FrameData>,
     current_frame: Option<FrameData>,
     /// Return path to the active GigE session's decode-buffer pool. When the UI
@@ -538,6 +425,8 @@ struct ViewerApp {
     /// Whether the worker is mid-job; new frames are skipped rather than queued.
     #[cfg(feature = "starsolve")]
     solve_busy: bool,
+    #[cfg(feature = "starsolve")]
+    solve_generation: u64,
     /// Centroids from the worker's last completed frame — the source for the
     /// overlay and the index space `matched_centroid_indices` refers to.
     #[cfg(feature = "starsolve")]
@@ -598,13 +487,7 @@ struct ViewerApp {
     camera_source: CameraSource,
     capture_state: CaptureState,
     capture_running: bool,
-    recording: bool,
-    rec_tx: Option<Sender<RecordMsg>>,
-    /// Recording writer thread; joined on stop/exit so the file is always
-    /// fully flushed before the process can go away.
-    rec_join: Option<thread::JoinHandle<()>>,
-    rec_filename: String,
-    rec_frame_count: u32,
+    recording: Option<recording::Recording>,
 
     fits_fps: Arc<AtomicU32>,
     fits_playback: Arc<FitsPlayback>,
@@ -627,6 +510,7 @@ struct ViewerApp {
     /// Everything past this index that is a warning or error is "unread".
     log_seen: usize,
     log_rx: Receiver<LogEntry>,
+    #[cfg_attr(not(any(has_focuser, feature = "svbony", feature = "indi", feature = "gev")), allow(dead_code))]
     log_tx: Sender<LogEntry>,
 
     /// The focuser, if one is connected: an EAF on its own USB cable, or the
@@ -654,7 +538,7 @@ struct ViewerApp {
     // Background subtraction
     bg_subtract_enabled: bool,
     bg_percentile: f32,
-    bg_image: Option<Vec<f32>>,
+    bg_image: Option<Arc<Vec<f32>>>,
     /// Percentile `bg_image` was computed at; a mismatch with `bg_percentile`
     /// means a recompute is owed.
     bg_computed_pct: Option<f32>,
@@ -667,12 +551,8 @@ struct ViewerApp {
 
     // Async file dialog result
     pending_fits_path: Option<Receiver<Option<std::path::PathBuf>>>,
-    // Async FITS loading result (path, source, optional background)
+    // Async FITS loading result (path, source)
     pending_fits_load: Option<Receiver<FitsLoadResult>>,
-    /// Bumped whenever the source changes, so a superseded FITS load's
-    /// first-frame preview never reaches the screen.
-    fits_load_gen: Arc<AtomicU64>,
-
     /// Every discovered device across all backends, in registry order — the
     /// unified list behind the Source menu, `source_label`, and `open_source`.
     discovered: Vec<sources::DiscoveredSource>,
@@ -826,44 +706,52 @@ impl ViewerApp {
         // Theme colors are applied each frame by apply_theme()
         cc.egui_ctx.set_global_style(style);
 
-        // Producers send into a pump thread that forwards to the UI channel
-        // and wakes egui, so a frame repaints the moment it lands instead of
-        // waiting on a polled tick.
-        let (frame_tx, pump_rx) = bounded::<FrameData>(2);
-        let (pump_tx, frame_rx) = bounded::<FrameData>(2);
-        let pump_ctx = cc.egui_ctx.clone();
-        let pump_drops = Arc::new(AtomicU64::new(0));
-        let pump_drops_thread = Arc::clone(&pump_drops);
-        thread::spawn(move || {
-            // Coalesce repaint requests to ~display rate: at 100+ fps a repaint
-            // per frame renders far more often than the screen refreshes and
-            // wastes CPU/GPU. We still repaint within one 16 ms window of a
-            // frame landing (the drain keeps only the latest), so the newest
-            // frame is on screen with imperceptible latency.
-            const REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
-            let mut last_repaint = Instant::now() - REPAINT_INTERVAL;
-            while let Ok(frame) = pump_rx.recv() {
-                // Same drop-when-full semantics producers had sending directly.
-                if pump_tx.try_send(frame).is_err() {
-                    pump_drops_thread.fetch_add(1, Ordering::Relaxed);
-                }
-                let since = last_repaint.elapsed();
-                if since >= REPAINT_INTERVAL {
-                    pump_ctx.request_repaint();
-                    last_repaint = Instant::now();
-                } else {
-                    // Guarantee a repaint by the end of the current window.
-                    pump_ctx.request_repaint_after(REPAINT_INTERVAL - since);
+        let mut app = Self::idle(cc.egui_ctx.clone());
+        app.discovered = sources::discover(false);
+        app.start_network_discovery();
+        #[cfg(feature = "starsolve")]
+        app.load_config();
+        let ui_cfg = UiConfig::load();
+        app.apply_ui_config(&ui_cfg);
+
+        // A focuser is its own device: reopen it if it was open last time.
+        // The scan runs on its own thread; the connect follows when it lands.
+        #[cfg(feature = "eaf")]
+        {
+            app.eaf_autoconnect = ui_cfg.eaf_connect == Some(true);
+            app.refresh_eaf_devices();
+        }
+
+        // Startup source precedence: an explicit CLI descriptor (or bare FITS
+        // path) wins; otherwise reconnect to the last source used; otherwise
+        // stay idle and let the user pick from the Source menu.
+        if let Some(arg) = std::env::args().nth(1) {
+            match CameraSource::parse_descriptor(&arg) {
+                Ok(src) => app.open_source(src),
+                Err(e) => app.add_log(LogEntry::error(format!("Command-line source: {}", e))),
+            }
+        } else if let Ok(desc) = std::fs::read_to_string(Self::last_source_path()) {
+            let desc = desc.trim();
+            if !desc.is_empty() {
+                match CameraSource::parse_descriptor(desc) {
+                    Ok(src) => {
+                        app.add_log(LogEntry::info(format!("Reconnecting to last source: {}", desc)));
+                        app.open_source(src);
+                    }
+                    Err(e) => app.add_log(LogEntry::error(format!("Remembered source: {}", e))),
                 }
             }
-        });
+        }
+
+        app
+    }
+
+    /// Construct without enumerating hardware or reconnecting to a source.
+    fn idle(ctx: egui::Context) -> Self {
+        let (frame_tx, frame_rx, pump_drops) = FrameSender::channel(ctx);
         let (log_tx, log_rx) = bounded(64);
 
         let log = vec![LogEntry::info("Viewer started".to_string())];
-
-        // USB backends answer in milliseconds; the network ones are left to
-        // `refresh_sources`' worker so they don't hold the window closed.
-        let discovered = sources::discover(false);
 
         // Each addressed backend's connect field starts at its registry
         // default ("localhost" for INDI, empty for GigE).
@@ -893,8 +781,7 @@ impl ViewerApp {
         #[cfg(feature = "starsolve")]
         let (solve_tx, solve_rx) = spawn_solve_worker();
 
-        #[allow(unused_mut)]
-        let mut app = Self {
+        Self {
             frame_tx, frame_rx,
             current_frame: None,
             #[cfg(feature = "gev")]
@@ -954,6 +841,8 @@ impl ViewerApp {
             #[cfg(feature = "starsolve")]
             solve_busy: false,
             #[cfg(feature = "starsolve")]
+            solve_generation: 0,
+            #[cfg(feature = "starsolve")]
             last_centroids: Vec::new(),
             #[cfg(feature = "starsolve")]
             last_solve: None,
@@ -985,11 +874,7 @@ impl ViewerApp {
             #[cfg(feature = "gev")]
             gev_rate_prev: (0, Instant::now()),
             camera_source, capture_state, capture_running,
-            recording: false,
-            rec_tx: None,
-            rec_join: None,
-            rec_filename: String::new(),
-            rec_frame_count: 0,
+            recording: None,
             fits_fps: Arc::new(AtomicU32::new(10)),
             fits_playback: Arc::new(FitsPlayback::new()),
             side_panel_open: true,
@@ -1024,8 +909,7 @@ impl ViewerApp {
             fits_frames: None,
             pending_fits_path: None,
             pending_fits_load: None,
-            fits_load_gen: Arc::new(AtomicU64::new(0)),
-            discovered,
+            discovered: Vec::new(),
             pending_network_discovery: None,
             connect_dialog_open: false,
             manual_inputs,
@@ -1034,44 +918,7 @@ impl ViewerApp {
             #[cfg(feature = "indi")]
             indi_filter: String::new(),
             camera_error: None,
-        };
-
-        app.start_network_discovery();
-        #[cfg(feature = "starsolve")]
-        app.load_config();
-        let ui_cfg = UiConfig::load();
-        app.apply_ui_config(&ui_cfg);
-
-        // A focuser is its own device: reopen it if it was open last time.
-        // The scan runs on its own thread; the connect follows when it lands.
-        #[cfg(feature = "eaf")]
-        {
-            app.eaf_autoconnect = ui_cfg.eaf_connect == Some(true);
-            app.refresh_eaf_devices();
         }
-
-        // Startup source precedence: an explicit CLI descriptor (or bare FITS
-        // path) wins; otherwise reconnect to the last source used; otherwise
-        // stay idle and let the user pick from the Source menu.
-        if let Some(arg) = std::env::args().nth(1) {
-            match CameraSource::parse_descriptor(&arg) {
-                Ok(src) => app.open_source(src),
-                Err(e) => app.add_log(LogEntry::error(format!("Command-line source: {}", e))),
-            }
-        } else if let Ok(desc) = std::fs::read_to_string(Self::last_source_path()) {
-            let desc = desc.trim();
-            if !desc.is_empty() {
-                match CameraSource::parse_descriptor(desc) {
-                    Ok(src) => {
-                        app.add_log(LogEntry::info(format!("Reconnecting to last source: {}", desc)));
-                        app.open_source(src);
-                    }
-                    Err(e) => app.add_log(LogEntry::error(format!("Remembered source: {}", e))),
-                }
-            }
-        }
-
-        app
     }
 
     /// Restore remembered display and layout settings. Window geometry is
@@ -1565,291 +1412,6 @@ impl ViewerApp {
         ctx.set_global_style(style);
     }
 
-    /// Absolute, writable directory for recordings. Using an absolute path under
-    /// the user's Documents folder (with fallbacks) matters for bundled apps:
-    /// a double-clicked macOS `.app` runs with the working directory set to `/`,
-    /// so a relative `data/` path is not creatable and recording silently fails.
-    fn recordings_dir() -> std::path::PathBuf {
-        dirs::document_dir()
-            .or_else(dirs::data_dir)
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("AstroViewer")
-    }
-
-    fn start_recording(&mut self) {
-        // Create recordings directory (absolute path — see recordings_dir docs)
-        let data_dir = Self::recordings_dir();
-        if let Err(e) = std::fs::create_dir_all(&data_dir) {
-            self.add_log(LogEntry::error(format!(
-                "Failed to create recordings dir {}: {}", data_dir.display(), e
-            )));
-            return;
-        }
-
-        let filename = format!("astroviewer-{}.fits", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        let filepath = data_dir.join(&filename);
-
-        let (tx, rx) = bounded::<RecordMsg>(16);
-        let log_tx = self.log_tx.clone();
-        let full_path = filepath.display().to_string();
-        let fname = full_path.clone();
-        // Camera name for INSTRUME; file playback isn't an instrument.
-        let instrume = match &self.camera_source {
-            CameraSource::None | CameraSource::FitsFile(_) => None,
-            #[allow(unreachable_patterns)]
-            _ => Some(self.source_label()),
-        };
-
-        let join = thread::spawn(move || {
-            use fitskit::{FitsFile, Hdu, ImageData, PixelData, HeaderValue};
-            use std::io::Write;
-
-            // Stream each HDU to disk as its frame arrives (a FITS file is a
-            // plain concatenation of HDUs). This keeps memory flat regardless
-            // of recording length and means the data is on disk continuously —
-            // the old accumulate-then-write design held gigabytes in RAM and
-            // wrote them only at Stop, so quitting during that final write
-            // truncated the file.
-            let file = match std::fs::File::create(&filepath) {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = log_tx.send(LogEntry::error(format!("Failed to create {}: {}", fname, e)));
-                    // Drain until Stop so senders don't block on a full channel.
-                    while let Ok(msg) = rx.recv() {
-                        if matches!(msg, RecordMsg::Stop) { break; }
-                    }
-                    return;
-                }
-            };
-            let mut writer = std::io::BufWriter::new(file);
-
-            let mut primary = FitsFile::with_empty_primary();
-            primary.primary_mut().header.set("OBJECT", HeaderValue::String("Recording".into()), None);
-            if let Some(name) = instrume {
-                primary.primary_mut().header.set("INSTRUME", HeaderValue::String(name), Some("camera"));
-            }
-            // After the first error, keep draining frames (so the UI thread's
-            // sends don't back up) but stop writing; the error is reported at
-            // Stop.
-            let mut write_err: Option<String> =
-                primary.primary().write_to(&mut writer).err().map(|e| e.to_string());
-            let mut frame_count: u32 = 0;
-
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    RecordMsg::Frame { mono, width, height, date_obs, exptime_s, cfa, gain, offset, ccd_temp, set_temp, wcs, bit_depth } => {
-                        if write_err.is_some() {
-                            continue;
-                        }
-                        // Store as unsigned 16-bit via BZERO=32768. A U16 frame
-                        // converts straight from its native buffer (bit-for-bit
-                        // identical to the old f32 path for integer sources); an
-                        // F32 frame (float FITS / background-subtracted) keeps
-                        // the clamp(0,65535) semantics.
-                        let pixels_i16: Vec<i16> = match &mono {
-                            Pixels::U16(v) => v.iter().map(|&px| (px as i32 - 32768) as i16).collect(),
-                            Pixels::F32(v) => v.iter().map(|&val| {
-                                let clamped = val.clamp(0.0, 65535.0) as u16;
-                                (clamped as i32 - 32768) as i16
-                            }).collect(),
-                        };
-
-                        let img = ImageData::new(
-                            vec![width as usize, height as usize],
-                            PixelData::I16(pixels_i16),
-                        );
-                        let mut hdu = Hdu::image_extension(img);
-                        hdu.header.set("BZERO", HeaderValue::Float(32768.0), Some("unsigned 16-bit offset"));
-                        hdu.header.set("BSCALE", HeaderValue::Float(1.0), Some("default scaling"));
-                        hdu.header.set("DATE-OBS", HeaderValue::String(date_obs), Some("estimated mid-exposure UTC"));
-                        hdu.header.set("EXPTIME", HeaderValue::Float(exptime_s), Some("exposure time in seconds"));
-                        hdu.header.set("BITDEPTH", HeaderValue::Integer(bit_depth as i64), Some("sensor ADC bit depth"));
-                        // Only written when the pixels still carry an intact
-                        // mosaic (no hardware or superpixel binning) so
-                        // calibration software never demosaics mono data.
-                        if let Some(pat) = cfa {
-                            hdu.header.set("BAYERPAT", HeaderValue::String(pat.into()), Some("CFA order of pixel (0,0)"));
-                            hdu.header.set("XBAYROFF", HeaderValue::Integer(0), Some("CFA X phase offset"));
-                            hdu.header.set("YBAYROFF", HeaderValue::Integer(0), Some("CFA Y phase offset"));
-                        }
-                        if let Some(g) = gain {
-                            hdu.header.set("GAIN", HeaderValue::Float(g), Some("camera gain setting"));
-                        }
-                        if let Some(o) = offset {
-                            hdu.header.set("OFFSET", HeaderValue::Float(o), Some("black level / bias offset (ADU)"));
-                        }
-                        if let Some(t) = ccd_temp {
-                            hdu.header.set("CCD-TEMP", HeaderValue::Float(t), Some("sensor temperature (C)"));
-                        }
-                        if let Some(t) = set_temp {
-                            hdu.header.set("SET-TEMP", HeaderValue::Float(t), Some("cooler setpoint (C)"));
-                        }
-                        if let Some(w) = wcs {
-                            w.write(&mut hdu.header);
-                        }
-                        match hdu.write_to(&mut writer) {
-                            Ok(()) => frame_count += 1,
-                            Err(e) => write_err = Some(e.to_string()),
-                        }
-                    }
-                    RecordMsg::Stop => break,
-                }
-            }
-
-            // Flush the buffered tail and force it to disk before claiming
-            // success — BufWriter's Drop silently ignores flush errors.
-            if write_err.is_none() {
-                let finished = writer
-                    .flush()
-                    .and_then(|()| writer.into_inner().map_err(|e| e.into_error())?.sync_all());
-                if let Err(e) = finished {
-                    write_err = Some(e.to_string());
-                }
-            }
-
-            match write_err {
-                Some(e) => {
-                    let _ = log_tx.send(LogEntry::error(
-                        format!("Failed to write {}: {} ({} frames written)", fname, e, frame_count)
-                    ));
-                }
-                None if frame_count > 0 => {
-                    let _ = log_tx.send(LogEntry::info(
-                        format!("Recording saved: {} ({} frames)", fname, frame_count)
-                    ));
-                }
-                None => {
-                    let _ = std::fs::remove_file(&filepath);
-                    let _ = log_tx.send(LogEntry::info("Recording cancelled (no frames)".to_string()));
-                }
-            }
-        });
-
-        self.rec_join = Some(join);
-        self.rec_tx = Some(tx);
-        self.rec_filename = filename.clone();
-        self.rec_frame_count = 0;
-        self.recording = true;
-        // Tell the GEV capture thread to keep every frame (never skip decode)
-        // while recording.
-        #[cfg(feature = "gev")]
-        if let CaptureState::Gev { ref handle, .. } = self.capture_state {
-            handle.recording.store(true, Ordering::Relaxed);
-        }
-        self.add_log(LogEntry::info(format!("Recording started: {}", full_path)));
-    }
-
-    fn stop_recording(&mut self) {
-        if let Some(tx) = self.rec_tx.take() {
-            let _ = tx.send(RecordMsg::Stop);
-        }
-        // Wait for the writer to drain the queue, flush, and fsync — the
-        // "Recording saved" log line arrives only once the data is on disk,
-        // and quitting right after Stop can no longer truncate the file.
-        if let Some(jh) = self.rec_join.take() {
-            let _ = jh.join();
-        }
-        self.recording = false;
-        // Let the GEV capture thread resume skipping decode on frames the UI
-        // can't keep up with.
-        #[cfg(feature = "gev")]
-        if let CaptureState::Gev { ref handle, .. } = self.capture_state {
-            handle.recording.store(false, Ordering::Relaxed);
-        }
-        self.add_log(LogEntry::info(format!(
-            "Recording stopped: {} ({} frames)", self.rec_filename, self.rec_frame_count
-        )));
-    }
-
-    fn record_frame(&mut self, frame: &FrameData) {
-        if let Some(tx) = &self.rec_tx {
-            // Exposure, gain, and temperatures from the active camera's controls.
-            #[cfg_attr(not(any(feature = "svbony", feature = "gev", feature = "toupcam", feature = "indi")), allow(unused_mut))]
-            let mut exposure_us: f64 = 0.0;
-            #[cfg_attr(not(any(feature = "svbony", feature = "gev", feature = "toupcam")), allow(unused_mut))]
-            let mut gain: Option<f64> = None;
-            #[cfg_attr(not(any(feature = "svbony", feature = "gev", feature = "toupcam")), allow(unused_mut))]
-            let mut offset: Option<f64> = None;
-            #[cfg_attr(not(feature = "toupcam"), allow(unused_mut))]
-            let mut ccd_temp: Option<f64> = None;
-            #[cfg_attr(not(feature = "toupcam"), allow(unused_mut))]
-            let mut set_temp: Option<f64> = None;
-            #[cfg(feature = "svbony")]
-            if let CaptureState::SVBony { ref control_values, .. } = self.capture_state {
-                exposure_us = control_values.iter()
-                    .find(|(ct, _, _)| *ct == svbony::ControlType::Exposure)
-                    .map(|(_, v, _)| *v as f64)
-                    .unwrap_or(0.0);
-                gain = control_values.iter()
-                    .find(|(ct, _, _)| *ct == svbony::ControlType::Gain)
-                    .map(|(_, v, _)| *v as f64);
-                offset = control_values.iter()
-                    .find(|(ct, _, _)| *ct == svbony::ControlType::BlackLevel)
-                    .map(|(_, v, _)| *v as f64);
-            }
-            #[cfg(feature = "gev")]
-            if let CaptureState::Gev { ref controls, .. } = self.capture_state {
-                // GenICam ExposureTime is reported in microseconds.
-                exposure_us = controls.iter()
-                    .find(|c| c.name == "ExposureTime")
-                    .map(|c| c.fvalue)
-                    .unwrap_or(0.0);
-                gain = controls.iter().find(|c| c.name == "Gain").map(|c| c.fvalue);
-                offset = controls.iter().find(|c| c.name == "BlackLevel").map(|c| c.fvalue);
-            }
-            #[cfg(feature = "toupcam")]
-            if let CaptureState::Toupcam { ref controls, .. } = self.capture_state {
-                exposure_us = controls.exposure_us as f64;
-                gain = Some(controls.gain as f64);
-                // The pedestal lives in the probe-gated Advanced table.
-                offset = controls.advanced.iter()
-                    .find(|c| c.opt.0 == toupcam::sys::TOUPCAM_OPTION_BLACKLEVEL)
-                    .map(|c| c.value as f64);
-                ccd_temp = controls.temperature_c.map(|t| t as f64);
-                set_temp = controls.tec_on.then_some(controls.tec_target_c as f64);
-            }
-            #[cfg(feature = "indi")]
-            if let CaptureState::Indi { exposure_s, .. } = self.capture_state {
-                // Use the requested exposure — the driver's CCD_EXPOSURE value
-                // counts down during the exposure, so it isn't the duration.
-                exposure_us = exposure_s * 1_000_000.0;
-            }
-            let exptime_s = exposure_us / 1_000_000.0;
-            // Estimate mid-exposure: now is ~end of readout, so midpoint ≈ now - exposure/2
-            let mid = chrono::Utc::now() - chrono::Duration::microseconds((exposure_us / 2.0) as i64);
-            let date_obs = mid.format("%Y-%m-%dT%H:%M:%S%.3f").to_string();
-
-            // WCS from the most recent lock. It may trail the frame by a
-            // solve job; at live frame rates that is the same pointing.
-            #[cfg(feature = "starsolve")]
-            let wcs = self
-                .last_solve
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .and_then(|sol| wcs::WcsKeys::from_solution(sol, frame.width, frame.height));
-            #[cfg(not(feature = "starsolve"))]
-            let wcs = None;
-            let msg = RecordMsg::Frame {
-                mono: frame.mono.clone(),
-                width: frame.width,
-                height: frame.height,
-                date_obs,
-                exptime_s,
-                cfa: frame.cfa,
-                gain,
-                offset,
-                ccd_temp,
-                set_temp,
-                wcs,
-                bit_depth: frame.bit_depth,
-            };
-            if tx.try_send(msg).is_ok() {
-                self.rec_frame_count += 1;
-            }
-        }
-    }
-
     fn poll_log(&mut self) {
         while let Ok(entry) = self.log_rx.try_recv() {
             self.add_log(entry);
@@ -1863,9 +1425,11 @@ impl ViewerApp {
 
     /// Toolbar Stop. For a GigE session, pause acquisition but keep the
     /// session (control, socket, stream channel) so Play resumes without the
-    /// teardown-and-reconnect that wedges some cameras' stream engines. Every
-    /// other source stops fully.
+    /// teardown-and-reconnect that wedges some cameras' stream engines.
+    /// FITS pauses in place. Other sources stop fully.
     fn pause_or_stop(&mut self) {
+        #[cfg(all(feature = "focus", has_focuser))]
+        self.abort_autofocus();
         #[cfg(feature = "gev")]
         if let CaptureState::Gev { handle, .. } = &self.capture_state {
             let _ = handle.cmd_tx.send(camera::gev::GevCmd::Pause);
@@ -1973,10 +1537,9 @@ impl ViewerApp {
     }
 
     fn stop_capture(&mut self) {
-        // Abandon any FITS load still in flight: invalidate its preview frame
-        // and drop the receiver, so a file that finishes loading after the
-        // user has moved to another source cannot start playing over it.
-        self.fits_load_gen.fetch_add(1, Ordering::Relaxed);
+        self.stop_recording();
+        #[cfg(feature = "starsolve")]
+        self.reset_solve();
         self.pending_fits_load = None;
         match std::mem::replace(&mut self.capture_state, CaptureState::Stopped) {
             CaptureState::Fits { _stop_tx } => {}
@@ -2020,12 +1583,14 @@ impl ViewerApp {
         self.pending_bg = None;
         self.frame_times.clear();
         self.fps = 0.0;
-        self.pump_drops.store(0, Ordering::Relaxed);
+        // A previous pump, FITS preview or playback thread may still be sending.
+        // Rotate both ends so it cannot reach the new display or recorder.
+        (self.frame_tx, self.frame_rx, self.pump_drops) = self.frame_tx.fresh();
         self.ui_drain_drops = 0;
-        while self.frame_rx.try_recv().is_ok() {}
-        if self.recording {
-            self.stop_recording();
-        }
+        self.bg_subtract_enabled = false;
+        self.bg_image = None;
+        self.bg_computed_pct = None;
+        self.bg_hist_range = None;
     }
 
     /// Install `frame` as the current frame, returning the outgoing frame's
@@ -2065,14 +1630,11 @@ impl ViewerApp {
         // starts once the whole file is in. Skipped if the user has moved on
         // to another source by then.
         let frame_tx = self.frame_tx.clone();
-        let load_gen = Arc::clone(&self.fits_load_gen);
-        let my_gen = load_gen.load(Ordering::Relaxed);
         std::thread::spawn(move || {
             let path_str = path.to_str().unwrap_or("").to_string();
             let preview = |mono, w, h, depth| {
-                if load_gen.load(Ordering::Relaxed) == my_gen {
-                    let _ = frame_tx.try_send(FrameData::from_pixels(mono, w, h, depth));
-                }
+                // The preview sender belongs exclusively to this source.
+                let _ = frame_tx.deliver(FrameData::from_pixels(mono, w, h, depth));
             };
             match fits_source::FitsSource::from_file_with_preview(&path_str, preview) {
                 Ok(source) => { let _ = tx.send(Ok((path, source))); }
@@ -2092,15 +1654,6 @@ impl ViewerApp {
                         let h = source.height;
                         let bd = source.bit_depth;
                         self.fits_frames = Some(source.frames());
-                        self.bg_image = None;
-                        self.bg_computed_pct = None;
-                        self.bg_hist_range = None;
-                        if nframes < 2 {
-                            self.bg_subtract_enabled = false;
-                        } else if self.bg_subtract_enabled {
-                            // Subtraction was left on from the previous file.
-                            self.recompute_background();
-                        }
                         let (stop_tx, stop_rx) = bounded(1);
                         self.fits_playback = Arc::new(FitsPlayback::new());
                         start_fits_capture(self.frame_tx.clone(), stop_rx, source, self.fits_fps.clone(), self.fits_playback.clone());
@@ -2142,7 +1695,7 @@ impl ViewerApp {
         if let Some(rx) = &self.pending_bg {
             if let Ok((pct, bg, elapsed)) = rx.try_recv() {
                 self.pending_bg = None;
-                self.bg_image = Some(bg);
+                self.bg_image = Some(Arc::new(bg));
                 self.bg_computed_pct = Some(pct);
                 self.bg_hist_range = None;
                 let nframes = self.fits_frames.as_ref().map_or(0, |f| f.num_frames());
@@ -2479,42 +2032,8 @@ impl ViewerApp {
                 }
             }
         }
-        // Collect the solve worker's last completed frame. Done on every UI
-        // update rather than only when a camera frame arrives, so `solve_busy`
-        // (and the "Solving…" indicator) reflects the worker, not the frame rate.
-        // Centroids and solve arrive together, so matched indices stay aligned.
         #[cfg(feature = "starsolve")]
-        if let Ok(out) = self.solve_rx.try_recv() {
-            self.solve_busy = false;
-            // A job dispatched before Solve was switched off lands here after
-            // the switch cleared everything; keeping it would bring the
-            // centroid and star overlays back on the next frame. Only the
-            // busy flag is taken from it.
-            if self.solve_enabled {
-                self.centroid_time_ms = out.extract_ms;
-                self.extract_error = out.extract_error;
-                self.psf_sigma_estimate = out.psf_sigma_estimate;
-                self.centroid_count = out.centroids.len();
-                self.last_centroids = out.centroids;
-                // Index-aligned with the centroids, so it is replaced with
-                // them even when this frame brought no solution.
-                self.last_field_match = out.field_match;
-                #[cfg(feature = "focus")]
-                if let Some(sample) = out.focus {
-                    self.focus_history.push(&sample, out.focuser.map(|(p, _)| p));
-                    #[cfg(has_focuser)]
-                    self.autofocus_sample(out.focuser, sample.hfr_px);
-                    self.focus_last = Some(sample);
-                }
-                if let Some(result) = out.solve {
-                    // Update FOV estimate from successful solve
-                    if let Ok(ref sol) = result {
-                        self.fov_estimate_deg = sol.fov_rad.to_degrees();
-                    }
-                    self.last_solve = Some(result);
-                }
-            }
-        }
+        self.poll_solve();
 
         let mut latest = None;
         loop {
@@ -2535,9 +2054,7 @@ impl ViewerApp {
                     if bg.len() == frame.mono.len() {
                         // The subtracted result has negatives, so the frame
                         // becomes the F32 variant. `make_f32_mut` widens a U16
-                        // buffer once; the frame is still uniquely owned here
-                        // (ahead of the solve-worker dispatch and the recorder),
-                        // so an already-F32 buffer edits in place for free.
+                        // buffer once and copies shared floating-point buffers on write.
                         let mono = frame.mono.make_f32_mut();
                         for (px, bg_val) in mono.iter_mut().zip(bg.iter()) {
                             *px -= bg_val;
@@ -2671,11 +2188,6 @@ impl ViewerApp {
                         }
                     }
                 }
-            }
-
-            // Record frame if recording
-            if self.recording {
-                self.record_frame(&frame);
             }
 
             self.replace_current_frame(frame);
@@ -4376,19 +3888,7 @@ impl ViewerApp {
                 widgets::styled_checkbox(ui, &mut self.solve_enabled, "Solve", &pal).changed();
             });
             if was_enabled && !self.solve_enabled {
-                // Nothing produced while off should linger: stale centroids
-                // would otherwise keep being drawn over every new frame, and a
-                // stale lock would keep seeding FOV/attitude hints.
-                self.last_solve = None;
-                self.last_field_match = None;
-                self.extract_error = None;
-                self.last_centroids.clear();
-                self.centroid_count = 0;
-                self.overlay_items.clear();
-                #[cfg(feature = "focus")]
-                {
-                    self.focus_last = None;
-                }
+                self.reset_solve();
             }
             // Overlay switches live beside the pipeline that produces them.
             widgets::tip(ui, "Marks at extracted star centroids, cyan (faint) to yellow (bright); zoom in for the shape ellipse. Hold H to hide all overlays", |ui| {
@@ -4441,8 +3941,7 @@ impl ViewerApp {
                 ui.label(egui::RichText::new("DB").color(pal.status_ok));
                 if widgets::styled_button(ui, "Unload", &pal).clicked() {
                     self.solver_db = None;
-                    self.last_solve = None;
-                    self.last_field_match = None;
+                    self.reset_solve();
                 }
             }
 
@@ -4930,7 +4429,7 @@ impl ViewerApp {
     fn autofocus_bar(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal();
         let running = self.autofocus.as_ref().is_some_and(|a| a.is_running());
-        let can_start = self.focuser.is_some() && self.solve_enabled && !running;
+        let can_start = self.focuser.is_some() && self.solve_enabled && !running && self.live_focus_stream();
         let mut start = false;
         let mut abort = false;
         ui.horizontal_wrapped(|ui| {
@@ -4969,6 +4468,8 @@ impl ViewerApp {
                 ("Connect a focuser in the side panel".to_string(), pal.status_warn)
             } else if !self.solve_enabled && !running {
                 ("Needs Solve on".to_string(), pal.status_warn)
+            } else if !running && !self.live_focus_stream() {
+                ("Waiting for live camera frames".to_string(), pal.status_warn)
             } else if let Some(af) = &self.autofocus {
                 let (done, total) = af.progress();
                 let color = match af.outcome() {
@@ -5408,11 +4909,6 @@ const KEY_HIDE_OVERLAYS: egui::Key = egui::Key::H;
 
 impl eframe::App for ViewerApp {
     fn on_exit(&mut self) {
-        // Finish any in-flight recording first: the writer thread is joined
-        // so the FITS file is flushed and closed before the process exits.
-        if self.rec_tx.is_some() || self.rec_join.is_some() {
-            self.stop_recording();
-        }
         self.stop_capture();
         #[cfg(feature = "starsolve")]
         self.save_config();
@@ -5455,7 +4951,7 @@ impl eframe::App for ViewerApp {
         // While capturing, frames wake the UI instantly via the pump thread;
         // this slow tick only keeps telemetry, logs, and INDI property updates
         // flowing between frames.
-        if self.capture_running { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+        if self.capture_running || self.recording.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
         #[cfg(has_focuser)]
         if self.focuser.as_ref().is_some_and(|f| f.moving) { ctx.request_repaint_after(std::time::Duration::from_millis(50)); }
         #[cfg(feature = "eaf")]
@@ -5550,7 +5046,7 @@ impl eframe::App for ViewerApp {
             }
         }
         if sc_record {
-            if self.recording { self.stop_recording(); } else { self.start_recording(); }
+            if self.recording.is_some() { self.stop_recording(); } else { self.start_recording(); }
         }
 
         // Menu bar
@@ -5570,7 +5066,7 @@ impl eframe::App for ViewerApp {
                             ui.close();
                         }
                         ui.separator();
-                        if self.recording {
+                        if self.recording.is_some() {
                             if ui.add(egui::Button::new("Stop Recording").shortcut_text(ctx.format_shortcut(&SC_RECORD))).clicked() {
                                 self.stop_recording();
                                 ui.close();
@@ -5773,7 +5269,7 @@ impl eframe::App for ViewerApp {
                     // recording is unmistakable; sized to match the other
                     // transport buttons via the shared icon_button helper.
                     let rec_red = pal.status_err;
-                    if self.recording {
+                    if self.recording.is_some() {
                         // Blinking "armed" indicator to the left of the button.
                         // Honor reduced-motion: hold the dot solid if requested.
                         let reduced_motion = ui.style().animation_time <= 0.0;
@@ -5860,10 +5356,10 @@ impl eframe::App for ViewerApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    if self.recording {
+                    if let Some(rec) = &self.recording {
                         ui.label(egui::RichText::new(format!(
                             "\u{25CF} REC {} · {} frames",
-                            self.rec_filename, self.rec_frame_count
+                            rec.path.file_name().unwrap_or_default().to_string_lossy(), rec.written.load(Ordering::Relaxed)
                         )).size(small).monospace().color(pal.status_err));
                         sep(ui);
                     }
@@ -6077,61 +5573,12 @@ impl eframe::App for ViewerApp {
 
         // Connect-to-source window
         self.connect_dialog(&ctx);
-    }
-}
-
-/// Wall-clock budget for a single live plate-solve attempt.
-///
-/// Measured against real captures: a solve that is going to succeed lands well
-/// under this (0.5–6 ms), while one with no possible match runs until stopped —
-/// pattern combinations grow as C(n,4), so a few thousand read-noise centroids
-/// never terminate on their own. tetra3 honors this to the millisecond.
-#[cfg(feature = "starsolve")]
-const SOLVE_TIMEOUT_MS: u64 = 10;
-
-/// How far the previous solution may be off when it seeds the next solve, as a
-/// cone radius in radians.
-///
-/// tetra3 gathers every catalog star within the field plus this margin, so on
-/// a deep database a generous margin is the whole cost of a locked solve: on a
-/// 3.3° field with a magnitude-14 database, 2° took 8 ms where 0.5° took 2 ms
-/// and a blind solve 2.5 ms. What the hint has to cover is the drift between
-/// two frames, which is a small part of a field unless the mount is slewing;
-/// a tenth of the field does that at any focal length, and a hint that misses
-/// costs only the blind solve tetra3 falls back to.
-#[cfg(feature = "starsolve")]
-fn hint_uncertainty_rad(fov_rad: f32) -> f32 {
-    const FRACTION_OF_FOV: f32 = 0.1;
-    let (min, max) = (0.05_f32.to_radians(), 2.0_f32.to_radians());
-    if fov_rad.is_finite() {
-        (fov_rad * FRACTION_OF_FOV).clamp(min, max)
-    } else {
-        max
+        self.poll_recording();
     }
 }
 
 /// Set by the signal handler; the next UI pass turns it into a window close.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-/// One frame's work for the plate-solve worker: extract centroids, then solve
-/// them if a database is loaded.
-#[cfg(feature = "starsolve")]
-struct SolveJob {
-    mono: Arc<Vec<f32>>,
-    width: u32,
-    height: u32,
-    centroid_config: tetra3::CentroidExtractionConfig,
-    /// `None` when no database is loaded — the worker still extracts, so the
-    /// centroid overlay and star count keep working without a solver.
-    solve: Option<SolveParams>,
-    /// Focus measurement to run on this frame's centroids.
-    #[cfg(feature = "focus")]
-    focus: Option<focus::FocusConfig>,
-    /// Focuser `(position, moving)` when this frame was dispatched, so the
-    /// measurement comes back tagged with where the focuser was.
-    #[cfg(feature = "focus")]
-    focuser: Option<(i32, bool)>,
-}
 
 /// A solver database loading from disk on a worker thread.
 #[cfg(feature = "starsolve")]
@@ -6141,149 +5588,6 @@ struct SolverDbLoad {
     started: Instant,
     /// Fall back to the cached/bundled default database if this load fails.
     fallback: bool,
-}
-
-/// Solver inputs, snapshotted on the UI thread at dispatch time.
-#[cfg(feature = "starsolve")]
-struct SolveParams {
-    db: Arc<tetra3::SolverDatabase>,
-    fov_rad: f32,
-    fov_max_error: Option<f32>,
-    attitude_hint: Option<tetra3::Quaternion>,
-    camera_model: Option<tetra3::CameraModel>,
-}
-
-/// One frame's results. Centroids travel with their solve so
-/// `matched_centroid_indices` always indexes the centroids it was solved from.
-#[cfg(feature = "starsolve")]
-struct SolveOutput {
-    centroids: Vec<tetra3::Centroid>,
-    /// tetra3's reason when extraction failed (`centroids` is then empty).
-    extract_error: Option<String>,
-    /// PSF width tetra3 measured from the frame's bright stars.
-    psf_sigma_estimate: Option<f32>,
-    extract_ms: f32,
-    solve: Option<tetra3::SolveResult>,
-    /// Every centroid identified against the catalog, when the frame solved.
-    field_match: Option<starmatch::FieldMatch>,
-    #[cfg(feature = "focus")]
-    focus: Option<focus::FocusSample>,
-    #[cfg(feature = "focus")]
-    focuser: Option<(i32, bool)>,
-}
-
-/// Bring extraction settings into the range tetra3 accepts. The sliders
-/// already stay inside it; this covers settings read from a file. Limits that
-/// cannot be met are switched off rather than guessed at.
-#[cfg(feature = "starsolve")]
-fn sanitize_centroid_config(cfg: &mut tetra3::CentroidExtractionConfig) {
-    let def = tetra3::CentroidExtractionConfig::default();
-    if !cfg.sigma_threshold.is_finite() || cfg.sigma_threshold <= 0.0 {
-        cfg.sigma_threshold = def.sigma_threshold;
-    }
-    if !cfg.psf_sigma.is_finite() || cfg.psf_sigma <= 0.0 || cfg.psf_sigma > 10.0 {
-        cfg.psf_sigma = def.psf_sigma;
-    }
-    cfg.bg_block_size = cfg.bg_block_size.max(1);
-    if cfg.max_elongation.is_some_and(|v| v.is_nan() || v < 1.0) {
-        cfg.max_elongation = None;
-    }
-}
-
-/// Long-lived worker running extraction and solving off the UI thread. One
-/// thread for the life of the app rather than one per frame: at full sensor
-/// resolution a single job is ~100 ms of work, and the UI must stay responsive
-/// throughout.
-#[cfg(feature = "starsolve")]
-fn spawn_solve_worker() -> (Sender<SolveJob>, Receiver<SolveOutput>) {
-    let (job_tx, job_rx) = bounded::<SolveJob>(1);
-    let (out_tx, out_rx) = bounded::<SolveOutput>(1);
-    thread::spawn(move || {
-        // Keeps the extractor's full-frame working buffers between frames
-        // instead of allocating and first-touching them per job.
-        let mut extractor = tetra3::CentroidExtractor::new();
-        // Ends when the app drops the job sender.
-        while let Ok(job) = job_rx.recv() {
-            let t0 = Instant::now();
-            // `detection_binning` stays at tetra3's automatic choice: detect on
-            // the 2×2-binned frame once the PSF is wide enough to lose nothing.
-            let (centroids, extract_error, psf_sigma_estimate) =
-                match extractor.extract_from_raw(&job.mono, job.width, job.height, &job.centroid_config) {
-                    Ok(r) => (r.centroids, None, r.psf_sigma_estimate),
-                    Err(e) => (Vec::new(), Some(e.to_string()), None),
-                };
-            let extract_ms = t0.elapsed().as_secs_f32() * 1000.0;
-
-            // Focus figures ride on the same frame and centroids. A few
-            // thousand pixels of arithmetic; nothing next to extraction.
-            #[cfg(feature = "focus")]
-            let focus = job.focus.as_ref().map(|cfg| {
-                let stars: Vec<focus::Star> = centroids
-                    .iter()
-                    .map(|c| focus::Star {
-                        x: c.x,
-                        y: c.y,
-                        mass: c.mass.unwrap_or(0.0),
-                        // The overlay ellipse axes are 3σ; undo that for the
-                        // window size. The ratio is scale-free.
-                        sigma: c.shape.map(|m| overlays::cov_to_ellipse(m).0 / 3.0),
-                        elongation: c.shape.map(|m| {
-                            let (a, b, _) = overlays::cov_to_ellipse(m);
-                            if b > 0.0 { a / b } else { f32::INFINITY }
-                        }),
-                    })
-                    .collect();
-                focus::measure(&job.mono, job.width, job.height, &stars, cfg)
-            });
-
-            let solve = job.solve.map(|p| {
-                let mut cfg = tetra3::SolveConfig::new(p.fov_rad, job.width, job.height);
-                cfg.fov_max_error_rad = p.fov_max_error;
-                // Live tracking: a solve that cannot finish in a few ms is not
-                // worth finishing — the next frame is along shortly. Bounds the
-                // pathological case (thousands of read-noise centroids never
-                // matching, which otherwise burns a full core on every frame)
-                // without capping the centroid count real solves depend on.
-                cfg.solve_timeout_ms = Some(SOLVE_TIMEOUT_MS);
-                if let Some(cam) = p.camera_model {
-                    cfg.camera_model = cam;
-                }
-                if let Some(q) = p.attitude_hint {
-                    cfg.attitude_hint = Some(q);
-                    cfg.hint_uncertainty_rad = hint_uncertainty_rad(p.fov_rad);
-                }
-                let result = p.db.solve_from_centroids(&centroids, &cfg);
-                // The solver only compares its brightest few centroids with
-                // the catalog; identify the rest through the solution.
-                let field = result
-                    .as_ref()
-                    .ok()
-                    .map(|sol| starmatch::match_field(&centroids, sol, &p.db));
-                (result, field)
-            });
-            let (solve, field_match) = match solve {
-                Some((result, field)) => (Some(result), field),
-                None => (None, None),
-            };
-
-            let out = SolveOutput {
-                centroids,
-                extract_error,
-                psf_sigma_estimate,
-                extract_ms,
-                solve,
-                field_match,
-                #[cfg(feature = "focus")]
-                focus,
-                #[cfg(feature = "focus")]
-                focuser: job.focuser,
-            };
-            if out_tx.send(out).is_err() {
-                break;
-            }
-        }
-    });
-    (job_tx, out_rx)
 }
 
 #[cfg(has_focuser)]
@@ -6311,7 +5615,13 @@ impl ViewerApp {
         #[cfg(feature = "focus")]
         {
             let (p, m) = (f.position, f.moving);
-            self.autofocus_telemetry(p, m);
+            if self.autofocus.as_ref().is_some_and(|af| af.is_running())
+                && (!self.solve_enabled || !self.live_focus_stream())
+            {
+                self.abort_autofocus();
+            } else {
+                self.autofocus_telemetry(p, m);
+            }
         }
     }
 
@@ -6412,7 +5722,22 @@ impl ViewerApp {
     }
 
     #[cfg(feature = "focus")]
+    fn live_focus_stream(&self) -> bool {
+        if !self.capture_running || !self.capture_state.streaming() {
+            return false;
+        }
+        let Some(last) = self.frame_times.last() else { return false };
+        // Allow long exposures and slow readout, but stop a stalled camera.
+        let timeout = (3.0 * self.capture_state.exposure_seconds() + 5.0).max(10.0);
+        last.elapsed().as_secs_f64() <= timeout
+    }
+
+    #[cfg(feature = "focus")]
     fn start_autofocus(&mut self) {
+        if !self.live_focus_stream() {
+            self.add_log(LogEntry::warn("Autofocus needs live camera frames".into()));
+            return;
+        }
         let Some(f) = self.focuser.as_ref() else { return };
         if !self.solve_enabled {
             self.add_log(LogEntry::warn("Autofocus needs Solve enabled (Plate Solve tab)".into()));
@@ -6559,69 +5884,6 @@ impl ViewerApp {
 }
 
 impl ViewerApp {
-    /// Hand this frame to the solve worker, unless it is still busy with the
-    /// previous one — in which case this frame is skipped rather than queued, so
-    /// the pipeline always works on recent data instead of falling behind.
-    #[cfg(feature = "starsolve")]
-    fn maybe_dispatch_solve(&mut self, mono: &Pixels, w: u32, h: u32, bit_depth: u8) {
-        if self.solve_busy {
-            return;
-        }
-        // The worker needs owned `f32`. A U16 frame is widened here, after the
-        // busy check so a skipped frame costs nothing, and gets its own Arc so
-        // it never pins the pooled u16 buffer.
-        let mono = mono.to_f32_arc();
-
-        // Solver inputs, if a database is loaded. Without one the worker still
-        // extracts, so centroid overlays keep working.
-        let solve = self.solver_db.as_ref().map(|db| {
-            // Use previous solve's FOV if available, otherwise user estimate
-            let prev_solution = self.last_solve.as_ref().and_then(|s| s.as_ref().ok());
-            let prev_locked = prev_solution.is_some();
-            SolveParams {
-                db: db.clone(),
-                fov_rad: prev_solution
-                    .map(|s| s.fov_rad)
-                    .unwrap_or_else(|| self.fov_estimate_deg.to_radians()),
-                // Wide FOV tolerance for initial solve, tight once we have a lock
-                fov_max_error: Some(if prev_locked { 2.0_f32 } else { 10.0_f32 }.to_radians()),
-                // Seed tracking-mode solve with previous attitude when locked.
-                attitude_hint: prev_solution.map(|s| s.qicrs2cam),
-                camera_model: self.camera_model.clone(),
-            }
-        });
-
-        // Focus: stars whose peak reaches ~95% of full scale are treated as
-        // clipped. Judged on the frame the worker sees, so a background-
-        // subtracted frame is slightly lenient; the cores it lets through
-        // are already flat and drop out on the elongation cut or read wide.
-        #[cfg(feature = "focus")]
-        let focus_cfg = focus::FocusConfig {
-            saturation: Some(0.95 * ((1u64 << bit_depth) - 1) as f32),
-            roi: if self.focus_use_roi { self.image_viewer.roi_rect } else { None },
-            ..Default::default()
-        };
-        #[cfg(not(feature = "focus"))]
-        let _ = bit_depth;
-
-        let job = SolveJob {
-            mono,
-            width: w,
-            height: h,
-            centroid_config: self.centroid_config.clone(),
-            solve,
-            #[cfg(feature = "focus")]
-            focus: Some(focus_cfg),
-            #[cfg(feature = "focus")]
-            focuser: self.focuser_snapshot(),
-        };
-        if self.solve_tx.try_send(job).is_ok() {
-            self.solve_busy = true;
-        }
-    }
-
-
-
     /// The Connect window: every backend's discovered devices plus inline
     /// address entry for addressed backends (GigE by IP, INDI server), all
     /// grouped under one roof so the Source menu and side panel stay small.
@@ -6894,7 +6156,7 @@ impl ViewerApp {
 
 // ── Sim capture ─────────────────────────────────────────────────────────────
 
-fn start_fits_capture(tx: Sender<FrameData>, stop_rx: Receiver<()>, mut source: fits_source::FitsSource, target_fps: Arc<AtomicU32>, playback: Arc<FitsPlayback>) {
+fn start_fits_capture(tx: FrameSender, stop_rx: Receiver<()>, mut source: fits_source::FitsSource, target_fps: Arc<AtomicU32>, playback: Arc<FitsPlayback>) {
     let bit_depth = source.bit_depth;
     thread::spawn(move || {
         loop {
@@ -6917,7 +6179,7 @@ fn start_fits_capture(tx: Sender<FrameData>, stop_rx: Receiver<()>, mut source: 
             playback.pos.store(source.position(), Ordering::Relaxed);
             let mono = source.next_frame();
             let frame_data = FrameData::from_pixels(mono, source.width, source.height, bit_depth);
-            if tx.try_send(frame_data).is_err() && tx.is_empty() { break; }
+            if matches!(tx.deliver(frame_data), Err(crossbeam_channel::TrySendError::Disconnected(_))) { break; }
             let elapsed = t0.elapsed();
             if elapsed < frame_interval { thread::sleep(frame_interval - elapsed); }
         }
@@ -7202,7 +6464,7 @@ mod centroid_config_tests {
     /// The hint cone follows the field of view, within fixed bounds.
     #[test]
     fn hint_uncertainty_scales_with_fov() {
-        let deg = |fov: f32| super::hint_uncertainty_rad(fov.to_radians()).to_degrees();
+        let deg = |fov: f32| super::solver::hint_uncertainty_rad(fov.to_radians()).to_degrees();
         assert!((deg(3.33) - 0.333).abs() < 1e-3);
         assert!((deg(10.0) - 1.0).abs() < 1e-3);
         assert!((deg(0.2) - 0.05).abs() < 1e-4, "floor");

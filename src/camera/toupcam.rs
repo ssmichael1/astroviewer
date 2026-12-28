@@ -441,7 +441,7 @@ pub fn enumerate() -> Vec<DeviceInfo> {
 /// start a capture thread, and return a handle plus the initial control values.
 pub fn start_camera(
     info: &DeviceInfo,
-    frame_tx: Sender<crate::FrameData>,
+    frame_tx: crate::FrameSender,
     log_tx: Sender<crate::LogEntry>,
 ) -> anyhow::Result<(ToupHandle, ToupControls)> {
     let cam = Camera::open(&info.id)
@@ -681,7 +681,7 @@ pub fn start_camera(
 struct CaptureCtx {
     cam: Camera,
     cam_name: String,
-    frame_tx: Sender<crate::FrameData>,
+    frame_tx: crate::FrameSender,
     cmd_rx: Receiver<ToupCmd>,
     log_tx: Sender<crate::LogEntry>,
     telemetry_tx: Sender<ToupTelemetry>,
@@ -896,7 +896,7 @@ fn capture_loop(ctx: CaptureCtx) {
                 // The pixels only carry the mosaic if superpixel didn't
                 // average it away (hardware binning already covered above).
                 frame_data.cfa = if superpixel { None } else { cfa_live.map(|p| p.label()) };
-                if frame_tx.try_send(frame_data).is_err() && frame_tx.is_empty() {
+                if matches!(frame_tx.deliver(frame_data), Err(crossbeam_channel::TrySendError::Disconnected(_))) {
                     // Receiver dropped — the UI is gone.
                     let _ = cam.stop();
                     return;

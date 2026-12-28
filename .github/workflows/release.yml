@@ -197,10 +197,10 @@ jobs:
         shell: bash
         env:
           RUST_BACKTRACE: "1"
-        run: cargo test --release --features gev
+        run: cargo test --locked --release --features gev
       - name: Build
         shell: bash
-        run: cargo build --release --features "$FEATURES"
+        run: cargo build --locked --release --features "$FEATURES"
 
       - name: Package (macOS)
         if: matrix.name == 'macos'
@@ -316,22 +316,33 @@ jobs:
           OUT="viewer-${{ matrix.name }}"
           mkdir -p "dist/$OUT"
           cp target/release/viewer "dist/$OUT/viewer"
-          # The SVBony SDK is statically linked; only libusb is dynamic. Copy
-          # the versioned .so files + symlinks (-P preserves the symlinks) for
-          # the build's architecture. The ToupTek SDK is a dynamic libtoupcam.so.
-          # The `$ORIGIN` rpath makes them all resolve.
-          cp -P "$SVBCAMERA_SDK_PATH/lib/${{ matrix.libdir }}"/libusb-1.0.so* "dist/$OUT/"
+          # The SDK ZIP can contain empty files in place of the libusb
+          # symlinks. Recreate relative links to the versioned ELF library.
+          usb=("$SVBCAMERA_SDK_PATH/lib/${{ matrix.libdir }}"/libusb-1.0.so.0.*)
+          if [[ ${#usb[@]} != 1 || ! -s "${usb[0]}" ]]; then
+            echo "::error::Expected one versioned libusb library in the SVBony SDK"
+            exit 1
+          fi
+          cp "${usb[0]}" "dist/$OUT/"
+          ln -s "$(basename "${usb[0]}")" "dist/$OUT/libusb-1.0.so.0"
+          ln -s libusb-1.0.so.0 "dist/$OUT/libusb-1.0.so"
+          readelf -h "dist/$OUT/libusb-1.0.so" >/dev/null
           cp "$TOUPCAM_SDK_PATH/${{ matrix.touplibdir }}/libtoupcam.so" "dist/$OUT/"
           cp catalog/gaia_merged.bin "dist/$OUT/"
           # udev rule for non-root access to the ZWO EAF focuser (USB HID).
           # The EAF library itself is static; it needs the system libudev.so.1.
           cp packaging/linux/99-zwo-eaf.rules "dist/$OUT/"
-          ldd "dist/$OUT/viewer" | grep -iE 'usb|toupcam|udev' || true
+          deps=$(ldd "dist/$OUT/viewer")
+          echo "$deps"
+          if grep -q 'not found' <<< "$deps"; then
+            echo "::error::Missing runtime dependencies in $OUT"
+            exit 1
+          fi
           # libtoupcam is dynamic; libudev comes from the EAF focuser. The static
           # SVBony archive needs nothing from the shared libusb (the linker drops
           # it with --as-needed), so svbony is checked by a string literal below.
           for lib in libtoupcam.so libudev.so; do
-            ldd "dist/$OUT/viewer" | grep -q "$lib" \
+            grep -Fq "$lib" <<< "$deps" \
               || { echo "::error::viewer does not link $lib; built without the camera/focuser features?"; exit 1; }
           done
           for lit in "Using native format" "Plate Solve"; do

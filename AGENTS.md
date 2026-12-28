@@ -23,7 +23,10 @@ user-facing features, command-line sources, and platform setup.
 
 ## Code map
 
-- src/main.rs owns ViewerApp, the eframe event loop, UI and source lifecycle.
+- src/main.rs owns ViewerApp and startup. src/ui/ holds the eframe event loop,
+  panels, windows and camera controls. src/settings.rs handles configuration and
+  solver database provisioning. src/capture.rs manages source changes and frames.
+  src/focus_session.rs coordinates focuser connections and autofocus.
   src/sources.rs handles descriptors and discovery. src/camera/ holds SVBony,
   ToupTek, GigE Vision and INDI drivers. src/gige/ implements the network transport.
 - src/fits_source.rs handles FITS playback and temporal background estimation.

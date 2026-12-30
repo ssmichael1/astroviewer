@@ -9,6 +9,8 @@ egui = "0.38"
 egui_plot = "0.39"
 image = "0.25"
 anyhow = "1"
+bytemuck = "1"
+pollster = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Reads the original target of `log` records (tetra3 logs through `log`), to

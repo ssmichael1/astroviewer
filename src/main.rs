@@ -714,6 +714,13 @@ impl ViewerApp {
         }
 
         let mut app = Self::idle(cc.egui_ctx.clone());
+        if let Some(state) = &cc.wgpu_render_state {
+            app.image_viewer.init_gpu(state);
+            #[cfg(feature = "starsolve")]
+            if app.image_viewer.gpu_available() {
+                app.overlays.init_gpu(state);
+            }
+        }
         app.discovered = sources::discover(false);
         app.start_network_discovery();
         #[cfg(feature = "starsolve")]
@@ -1616,6 +1623,7 @@ impl ViewerApp {
         { self.frame_pool_return = None; }
         // Reopening a file reloads it, so nothing keeps these alive but us.
         self.fits_frames = None;
+        self.image_viewer.set_fits_cache(0);
         self.pending_bg = None;
         self.frame_times.clear();
         self.fps = 0.0;
@@ -5197,6 +5205,9 @@ impl eframe::App for ViewerApp {
                             ui.close();
                         }
                         ui.separator();
+                        ui.add_enabled(self.image_viewer.gpu_available(),
+                            egui::Checkbox::new(&mut self.image_viewer.gpu_enabled, "GPU image rendering"))
+                            .on_hover_text("Use GPU binning, stretch, colormap and star markers for the main image. Oversized frames use the CPU.");
                         ui.menu_button("Colormap", |ui| {
                             for &kind in ColormapKind::ALL {
                                 if menu_radio(ui, self.colormap.kind == kind, kind.name()) {
@@ -5602,14 +5613,20 @@ impl eframe::App for ViewerApp {
             .show(ui, |ui| {
             if let Some(frame) = &self.current_frame {
                 let still = !self.capture_running || self.fits_frames.as_ref().is_some_and(|f|f.num_frames()==1);
+                // Only cache original FITS planes. Never hold a camera pool buffer
+                // or a background-subtracted allocation across frames.
+                let loop_len = self.fits_frames.as_ref().zip(frame.fits_index)
+                    .filter(|(frames, i)| *i < frames.num_frames() && frame.mono.same_storage(&frames.frame(*i)))
+                    .map_or(0, |(frames, _)| frames.num_frames());
+                self.image_viewer.set_fits_cache(loop_len);
                 let resp = self.image_viewer.show(ui, &frame.mono, self.frame_serial, frame.width, frame.height, &self.display_params, &self.colormap, still);
                 #[cfg(feature = "starsolve")]
                 if let Some((response,rect)) = resp.view.filter(|_| !self.overlays_hidden && self.analysis_matches_frame()) {
-                    self.overlays.draw(ui, overlays::View {
+                    self.overlays.draw_main(ui, overlays::View {
                         response:&response, center:rect.center(), scale:rect.width()/frame.width as f32,
                         size:[frame.width,frame.height], pal:&pal, night:self.ui_theme==widgets::UiTheme::Night,
                         solution:self.last_solve.as_ref().and_then(|r|r.as_ref().ok()),
-                    });
+                    }, self.image_viewer.gpu_enabled);
                 }
                 self.cursor_pixel = resp.hovered_pixel;
                 self.cursor_value = resp.hovered_value;

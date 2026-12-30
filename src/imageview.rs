@@ -1,3 +1,5 @@
+mod gpu;
+
 use std::sync::Arc;
 
 use egui::{self, Color32, ColorImage, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
@@ -373,6 +375,8 @@ fn visible_region(view: Rect, image: Rect, width: u32, height: u32) -> [u32; 4] 
 
 /// Holds the texture and cached rendering state.
 pub struct ImageViewer {
+    gpu: Option<gpu::GpuImage>,
+    pub gpu_enabled: bool,
     texture: Option<TextureHandle>,
     /// The recolored frame. Shared with the texture manager rather than
     /// copied into it: uploading is a refcount bump, and by the next repaint
@@ -416,6 +420,8 @@ pub const ZOOM_STEP: f32 = 1.5;
 impl ImageViewer {
     pub fn new() -> Self {
         Self {
+            gpu: None,
+            gpu_enabled: false,
             texture: None,
             image: Arc::new(ColorImage::filled([1, 1], Color32::BLACK)),
             rgba_key: None,
@@ -431,6 +437,21 @@ impl ImageViewer {
             fit_scale: 1.0,
             max_zoom: 1.0,
         }
+    }
+
+    pub fn init_gpu(&mut self, state: &eframe::egui_wgpu::RenderState) {
+        self.gpu = gpu::GpuImage::new(state);
+        self.gpu_enabled = self.gpu.is_some();
+    }
+
+    pub fn set_fits_cache(&mut self, count: usize) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_loop_len(if self.gpu_enabled { count } else { 0 });
+        }
+    }
+
+    pub fn gpu_available(&self) -> bool {
+        self.gpu.is_some()
     }
 
     /// Show the whole frame.
@@ -562,7 +583,12 @@ impl ImageViewer {
         let key = RgbaKey::new(frame_serial, width, height, bin, params, colormap);
         let region = (bin == 1 && self.zoom >= 1.5)
             .then(|| visible_region(view_rect, image_rect, width, height));
-        if self.rgba_key != Some(key) || self.texture_region != region || self.texture.is_none() {
+        let gpu = if self.gpu_enabled {
+            self.gpu.as_mut().and_then(|gpu| gpu.render(mono_data, key, region, colormap))
+        } else {
+            None
+        };
+        if gpu.is_none() && (self.rgba_key != Some(key) || self.texture_region != region || self.texture.is_none()) {
             if let Some(bounds) = region {
                 self.update_region(mono_data, key, bounds, colormap);
             } else if still || self.rgba_key.is_some_and(|old| old.frame_serial==frame_serial) {
@@ -593,10 +619,10 @@ impl ImageViewer {
             image_rect.min + Vec2::new(right as f32, bottom as f32) * pixel_size,
         );
         let uv_max = {
-            let [bw, bh] = self.image.resolution();
+            let [bw, bh] = gpu.map_or_else(|| self.image.resolution().map(|n| n as u32), |(_, size)| size);
             Pos2::new(
-                (right - left) as f32 / (bw as u32 * bin) as f32,
-                (bottom - top) as f32 / (bh as u32 * bin) as f32,
+                (right - left) as f32 / (bw * bin) as f32,
+                (bottom - top) as f32 / (bh * bin) as f32,
             )
         };
 
@@ -606,9 +632,9 @@ impl ImageViewer {
         }
 
         // Draw the image with full interaction sense (hover + drag)
-        if let Some(tex) = &self.texture {
+        if let Some(id) = gpu.map(|(id, _)| id).or_else(|| self.texture.as_ref().map(TextureHandle::id)) {
             clipped.image(
-                tex.id(),
+                id,
                 texture_rect,
                 Rect::from_min_max(Pos2::new(0.0, 0.0), uv_max),
                 Color32::WHITE,

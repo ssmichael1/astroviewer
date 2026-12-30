@@ -166,9 +166,20 @@ is a headless version of the same pipeline with per-packet counters.
 
 Click a sidebar heading to collapse or expand its controls. The status bar
 shows frame dimensions, bit depth, display FPS, and cursor measurements.
-Scale changes apply immediately during pause. Still images reuse binned
-samples for range edits and intensity indices for palette changes. These
-display caches leave the original pixels available to analysis and recording.
+Scale changes apply immediately during pause. Display processing leaves
+the original pixels available for hover, analysis and recording.
+
+**View → GPU image rendering** enables GPU mean binning, linear/gamma
+and asinh stretch, colormap lookup and batched star markers in the main
+view. It starts enabled when the device supports the compute pipeline.
+Turn it off to compare the CPU renderer on the same frame. Frames beyond
+device limits use the CPU automatically. The separate ROI window keeps its
+existing rendering path.
+
+Changing display levels or palettes reuses the current GPU samples. At
+reduced zoom, original FITS sequences of up to 128 frames can also reuse
+binned samples across loops if the complete set fits in 192 MiB. This
+cache is released when the source stops or the binning changes.
 
 - **Colormaps:** Grayscale, Hot, Viridis, Inferno, Plasma, Magma, Cubehelix,
   Turbo. The Display dropdown previews each gradient.

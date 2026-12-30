@@ -1,5 +1,12 @@
 //! Measurement data is built once per extraction. Both views apply the current
 //! filters, density and selection to that immutable data on every repaint.
+mod gpu;
+
+#[cfg(test)]
+pub(crate) fn check_marker_pipeline(state: &eframe::egui_wgpu::RenderState) {
+    gpu::Markers::new(state).expect("star marker pipeline");
+}
+
 use crate::{
     starmatch::{CentroidState as State, FieldMatch, Projection},
     widgets::{self, Palette},
@@ -321,6 +328,7 @@ impl Settings {
 
 #[derive(Default)]
 pub struct Layer {
+    markers: Option<gpu::Markers>,
     pub settings: Settings,
     scene: Scene,
     pub pinned: Option<usize>,
@@ -562,7 +570,15 @@ impl View<'_> {
 }
 
 impl Layer {
+    pub fn init_gpu(&mut self, state: &eframe::egui_wgpu::RenderState) {
+        self.markers = gpu::Markers::new(state);
+    }
+
     pub fn draw(&mut self, ui: &Ui, v: View<'_>) {
+        self.draw_main(ui, v, false);
+    }
+
+    pub fn draw_main(&mut self, ui: &Ui, v: View<'_>, gpu_enabled: bool) {
         let cfg = &self.settings;
         if !cfg.enabled || v.size != self.scene.size {
             return;
@@ -643,7 +659,7 @@ impl Layer {
                 }
             }
             visible.push((i, c, state, extent));
-            if visible.len() == 4000 {
+            if visible.len() == gpu::LIMIT {
                 break;
             }
         }
@@ -664,6 +680,12 @@ impl Layer {
             .or(hover);
         let mut labels = Vec::new();
         let alpha = cfg.opacity as f32 / 100.;
+        // Share one instance buffer for the main view only. The ROI and
+        // legend remain independent egui draws. Reserve the marker layer
+        // before selection brackets, measurements and text.
+        let mut batch = self.markers.as_ref()
+            .filter(|_| gpu_enabled && !visible.is_empty())
+            .map(|gpu| (p.add(egui::Shape::Noop), gpu.batch(bounds, ui.ctx().pixels_per_point())));
         for (i, c, state, extent) in visible {
             let star = &self.scene.stars[i];
             let selected = Some(i) == active;
@@ -689,18 +711,16 @@ impl Layer {
                 0.
             };
             let outer = symbol_extent(radius, state, compact);
-            if contrast > 0. {
-                let outline = Color::from_black_alpha((210. * alpha * contrast) as u8);
-                symbol(
-                    &p,
-                    c,
-                    radius,
-                    outer,
-                    Stroke::new(width + 2., outline),
-                    state,
-                );
+            let outline = (210. * alpha * contrast) as u8;
+            if let Some((_, batch)) = &mut batch {
+                batch.push(c, radius, outer, stroke, state, outline);
+            } else {
+                if contrast > 0. {
+                    let edge = Stroke::new(width + 2., Color::from_black_alpha(outline));
+                    symbol(&p, c, radius, outer, edge, state);
+                }
+                symbol(&p, c, radius, outer, stroke, state);
             }
-            symbol(&p, c, radius, outer, stroke, state);
             let mut offset = extent + 2.;
             if cfg.ellipses && v.scale >= 1. {
                 if let Some((a, b, t)) = star.shape {
@@ -752,6 +772,9 @@ impl Layer {
             if let Some(h) = star.hfr.filter(|_| cfg.hfr && (selected || v.scale >= 3.)) {
                 labels.push((c, offset, h, selected));
             }
+        }
+        if let Some((slot, batch)) = batch {
+            p.set(slot, egui::Shape::Callback(batch.callback()));
         }
         if cfg.names && !self.scene.names.is_empty() {
             // Reserve named cores first. Their labels stay on the same side

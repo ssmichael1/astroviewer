@@ -451,11 +451,13 @@ mod tests {
         #[cfg(feature = "gev")]
         assert!(sender.can_skip_decode());
         assert_eq!(writer.join().unwrap(), 40);
+        let mut preview = None;
         let mut source = fits_source::FitsSource::from_file_with_preview(
             path.to_str().unwrap(),
-            |_, _, _, _| {},
+            |pixels, _, _, _| preview = Some(pixels),
         )
         .unwrap();
+        assert!(preview.unwrap().same_storage(&source.frames().frame(0)));
         assert_eq!(source.num_frames(), 40);
         assert_eq!(source.bit_depth, 12);
         for i in 0..40 {

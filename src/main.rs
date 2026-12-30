@@ -340,8 +340,30 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogTabLayer {
 
 // ── App ─────────────────────────────────────────────────────────────────────
 
-/// Result of an async FITS load: the path, the loaded source, and an optional precomputed background.
-type FitsLoadResult = Result<(std::path::PathBuf, fits_source::FitsSource), String>;
+// Each source owns both receivers. Dropping a load also discards its preview.
+struct FitsLoad {
+    path: std::path::PathBuf,
+    preview: Receiver<FrameData>,
+    result: Receiver<Result<fits_source::FitsSource, String>>,
+}
+
+impl FitsLoad {
+    fn start(path: std::path::PathBuf) -> Self {
+        let (preview_tx, preview) = bounded(1);
+        let (tx, result) = bounded(1);
+        let file = path.clone();
+        thread::spawn(move || {
+            let loaded = fits_source::FitsSource::from_file_with_preview(
+                file.to_str().unwrap_or(""),
+                |mono, w, h, depth| {
+                    let _ = preview_tx.send(FrameData::from_pixels(mono, w, h, depth));
+                },
+            );
+            let _ = tx.send(loaded.map_err(|e| e.to_string()));
+        });
+        Self { path, preview, result }
+    }
+}
 
 struct ViewerApp {
     help_page: Option<help::Page>,
@@ -557,7 +579,7 @@ struct ViewerApp {
     // Async file dialog result
     pending_fits_path: Option<Receiver<Option<std::path::PathBuf>>>,
     // Async FITS loading result (path, source)
-    pending_fits_load: Option<Receiver<FitsLoadResult>>,
+    pending_fits_load: Option<FitsLoad>,
     /// Every discovered device across all backends, in registry order — the
     /// unified list behind the Source menu, `source_label`, and `open_source`.
     discovered: Vec<sources::DiscoveredSource>,
@@ -692,7 +714,7 @@ fn install_style(ctx: &egui::Context) {
 }
 
 impl ViewerApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, startup: Option<FitsLoad>) -> Self {
         // Load system UI + monospace fonts (with a real semibold for emphasis).
         install_style(&cc.egui_ctx);
 
@@ -739,7 +761,9 @@ impl ViewerApp {
         // Startup source precedence: an explicit CLI descriptor (or bare FITS
         // path) wins; otherwise reconnect to the last source used; otherwise
         // stay idle and let the user pick from the Source menu.
-        if let Some(arg) = std::env::args().nth(1) {
+        if let Some(load) = startup {
+            app.attach_fits(load);
+        } else if let Some(arg) = std::env::args().nth(1) {
             match CameraSource::parse_descriptor(&arg) {
                 Ok(src) => app.open_source(src),
                 Err(e) => app.add_log(LogEntry::error(format!("Command-line source: {}", e))),
@@ -1658,33 +1682,17 @@ impl ViewerApp {
     }
 
     fn start_fits(&mut self, path: std::path::PathBuf) {
+        self.attach_fits(FitsLoad::start(path));
+    }
+
+    fn attach_fits(&mut self, load: FitsLoad) {
         self.stop_capture();
         self.add_log(LogEntry::info(format!(
             "Loading FITS: {}...",
-            path.file_name().unwrap_or_default().to_string_lossy()
+            load.path.file_name().unwrap_or_default().to_string_lossy()
         )));
-        self.camera_source = CameraSource::FitsFile(path.clone());
-
-        // Load in a background thread to keep the UI live. The temporal
-        // background is not computed here: it is only needed once the user
-        // turns subtraction on, and on a long cube it costs as much as the load.
-        let (tx, rx) = bounded(1);
-        self.pending_fits_load = Some(rx);
-        // The first frame goes on screen as soon as it is read; playback
-        // starts once the whole file is in. Skipped if the user has moved on
-        // to another source by then.
-        let frame_tx = self.frame_tx.clone();
-        std::thread::spawn(move || {
-            let path_str = path.to_str().unwrap_or("").to_string();
-            let preview = |mono, w, h, depth| {
-                // The preview sender belongs exclusively to this source.
-                let _ = frame_tx.deliver(FrameData::from_pixels(mono, w, h, depth));
-            };
-            match fits_source::FitsSource::from_file_with_preview(&path_str, preview) {
-                Ok(source) => { let _ = tx.send(Ok((path, source))); }
-                Err(e) => { let _ = tx.send(Err(format!("{}", e))); }
-            }
-        });
+        self.camera_source = CameraSource::FitsFile(load.path.clone());
+        self.pending_fits_load = Some(load);
     }
 
     fn poll_fits_load(&mut self) {
@@ -1694,11 +1702,15 @@ impl ViewerApp {
                 self.start_fits(path);
             }
         }
-        if let Some(rx) = &self.pending_fits_load {
-            if let Ok(result) = rx.try_recv() {
+        if let Some(load) = &self.pending_fits_load {
+            if let Ok(frame) = load.preview.try_recv() {
+                let _ = self.frame_tx.deliver(frame);
+            }
+            if let Ok(result) = load.result.try_recv() {
+                let path = load.path.clone();
                 self.pending_fits_load = None;
                 match result {
-                    Ok((path, source)) => {
+                    Ok(source) => {
                         let nframes = source.num_frames();
                         let w = source.width;
                         let h = source.height;
@@ -5043,7 +5055,9 @@ impl eframe::App for ViewerApp {
             }
         }
 
-        if self.pending_fits_load.is_some() || self.pending_bg.is_some() { ctx.request_repaint(); }
+        if self.pending_fits_load.is_some() || self.pending_bg.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         // While capturing, frames wake the UI instantly via the pump thread;
         // this slow tick only keeps telemetry, logs, and INDI property updates
         // flowing between frames.
@@ -5617,7 +5631,7 @@ impl eframe::App for ViewerApp {
                 // or a background-subtracted allocation across frames.
                 let loop_len = self.fits_frames.as_ref().zip(frame.fits_index)
                     .filter(|(frames, i)| *i < frames.num_frames() && frame.mono.same_storage(&frames.frame(*i)))
-                    .map_or(0, |(frames, _)| frames.num_frames());
+                    .map_or(usize::from(self.pending_fits_load.is_some()), |(frames, _)| frames.num_frames());
                 self.image_viewer.set_fits_cache(loop_len);
                 let resp = self.image_viewer.show(ui, &frame.mono, self.frame_serial, frame.width, frame.height, &self.display_params, &self.colormap, still);
                 #[cfg(feature = "starsolve")]
@@ -6440,6 +6454,11 @@ fn main() -> Result<()> {
             .with(LogTabLayer(library_log_tx))
             .init();
     }
+    // Overlap file reads and histogram computation with window and GPU startup.
+    let startup = std::env::args().nth(1).and_then(|arg| match CameraSource::parse_descriptor(&arg) {
+        Ok(CameraSource::FitsFile(path)) => Some(FitsLoad::start(path)),
+        _ => None,
+    });
     let options = eframe::NativeOptions {
         // Setting an explicit (empty) icon suppresses eframe's default behavior of
         // loading the bundled egui logo and calling setApplicationIconImage shortly
@@ -6459,7 +6478,7 @@ fn main() -> Result<()> {
         },
         ..Default::default()
     };
-    eframe::run_native("AstroViewer", options, Box::new(|cc| Ok(Box::new(ViewerApp::new(cc)))))
+    eframe::run_native("AstroViewer", options, Box::new(move |cc| Ok(Box::new(ViewerApp::new(cc, startup)))))
         .map_err(|e| anyhow::anyhow!("{}", e))?;
     Ok(())
 }

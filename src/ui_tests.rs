@@ -52,6 +52,28 @@ fn viewer_layout() {
 }
 
 #[test]
+fn replacing_fits_load_discards_queued_preview_and_late_result() {
+    let mut app = ViewerApp::idle(egui::Context::default());
+    let (old_tx, preview) = bounded(1);
+    let (result_tx, result) = bounded(1);
+    app.attach_fits(FitsLoad { path: "old.fits".into(), preview, result });
+    let frame = || FrameData::from_pixels(pixels::Pixels::U16(Arc::new(vec![1; 4])), 2, 2, 16);
+    old_tx.send(frame()).unwrap();
+
+    let (new_tx, preview) = bounded(1);
+    let (_result_tx, result) = bounded(1);
+    app.attach_fits(FitsLoad { path: "new.fits".into(), preview, result });
+    assert!(result_tx.try_send(Err("old error".into())).is_err());
+    app.poll_fits_load();
+    assert!(app.frame_rx.is_empty());
+    assert!(app.pending_fits_load.is_some());
+
+    new_tx.send(frame()).unwrap();
+    app.poll_fits_load();
+    assert!(app.frame_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+}
+
+#[test]
 fn hidden_sidebar_consumes_cancelled_file_picker() {
     let ctx = egui::Context::default();
     install_style(&ctx);

@@ -581,7 +581,7 @@ impl ImageViewer {
         // crosses an integer ratio rebuilds; ordinary repaints do not.
         let bin = display_bin_factor(width, display_w * ui.ctx().pixels_per_point()).min(width).min(height).max(1);
         let key = RgbaKey::new(frame_serial, width, height, bin, params, colormap);
-        let region = (bin == 1 && self.zoom >= 1.5)
+        let region = (bin == 1 && (self.gpu_enabled || self.zoom >= 1.5))
             .then(|| visible_region(view_rect, image_rect, width, height));
         let gpu = if self.gpu_enabled {
             self.gpu.as_mut().and_then(|gpu| gpu.render(mono_data, key, region, colormap))

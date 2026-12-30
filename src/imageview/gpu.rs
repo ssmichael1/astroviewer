@@ -14,7 +14,9 @@ pub(super) struct GpuImage {
     last: Option<(RgbaKey, [u32; 4])>,
     loop_len: usize,
     // These Arc clones only reference unmodified frames already held by the FITS source.
-    cached: Vec<(Pixels, wgpu::Buffer)>,
+    cached: Vec<(Pixels, wgpu::Texture)>,
+    integers: Vec<u16>,
+    floats: Vec<f32>,
 }
 
 struct Target {
@@ -99,12 +101,18 @@ impl GpuImage {
             last: None,
             loop_len: 0,
             cached: Vec::new(),
+            integers: Vec::new(),
+            floats: Vec::new(),
         })
     }
 
     pub(super) fn set_loop_len(&mut self, count: usize) {
         if self.loop_len != count {
             self.cached.clear();
+            if count == 0 {
+                self.integers = Vec::new();
+                self.floats = Vec::new();
+            }
             self.loop_len = count;
         }
     }
@@ -122,12 +130,18 @@ impl GpuImage {
         let w = (right - x).div_ceil(key.bin);
         let h = (bottom - y).div_ceil(key.bin);
         let limits = device.limits();
-        let bytes = if key.bin == 1 {
-            4
+        // At fit zoom a full sensor upload can cost more than parallel
+        // binning. Transfer only native-width means for reduced FITS views.
+        // Camera streams still use the compute shader for reduction.
+        let reduced = self.loop_len > 0 && key.bin > 1;
+        let bin = if reduced { 1 } else { key.bin };
+        let (sw, sh) = if reduced {
+            (w, h)
         } else {
-            w as u64 * h as u64 * 4
+            (right - x, bottom - y)
         };
-        if key.width.max(key.height) > limits.max_texture_dimension_2d
+        let bytes = if bin == 1 { 4 } else { w as u64 * h as u64 * 4 };
+        if sw.max(sh) > limits.max_texture_dimension_2d
             || bytes
                 > limits
                     .max_storage_buffer_binding_size
@@ -140,31 +154,10 @@ impl GpuImage {
         if self.last == Some((key, bounds)) {
             return Some((self.target.as_ref()?.id, [w, h]));
         }
-        let (format, stride, data): (_, _, &[u8]) = match pixels {
-            Pixels::U16(v) => (TextureFormat::R16Uint, 2, bytemuck::cast_slice(v)),
-            Pixels::F32(v) => (TextureFormat::R32Uint, 4, bytemuck::cast_slice(v)),
+        let (format, stride) = match pixels {
+            Pixels::U16(_) => (TextureFormat::R16Uint, 2u32),
+            Pixels::F32(_) => (TextureFormat::R32Uint, 4u32),
         };
-        let raw = self.source.get_or_insert_with(|| {
-            texture(
-                device,
-                "Sensor",
-                key.width,
-                key.height,
-                format,
-                TextureUsages::COPY_DST,
-            )
-        });
-        if (raw.width(), raw.height(), raw.format()) != (key.width, key.height, format) {
-            *raw = texture(
-                device,
-                "Sensor",
-                key.width,
-                key.height,
-                format,
-                TextureUsages::COPY_DST,
-            );
-            self.serial = None;
-        }
         let resize = self.target.as_ref().is_none_or(|t| {
             t.texture.width() != w || t.texture.height() != h || t.means.size() != bytes
         });
@@ -207,49 +200,87 @@ impl GpuImage {
                 .last
                 .is_some_and(|(prev, rect)| prev.bin == key.bin && rect == bounds);
         if !same_grid {
-            self.cached.clear()
+            self.cached.clear();
         }
-        let cache_loop = key.bin > 1
+        let cache_loop = reduced
             && (2..=128).contains(&self.loop_len)
-            && bytes * self.loop_len as u64 <= BUDGET;
-        let mut reuse = same_grid
+            && u64::from(sw) * u64::from(sh) * u64::from(stride) * self.loop_len as u64 <= BUDGET;
+        let reuse = same_grid
+            && self.serial == Some(key.frame_serial)
             && self
-                .last
-                .is_some_and(|(prev, _)| prev.frame_serial == key.frame_serial);
-        if !reuse && cache_loop {
-            if let Some((_, buf)) = self
+                .source
+                .as_ref()
+                .is_some_and(|t| (t.width(), t.height()) == (sw, sh));
+        if !reuse {
+            let hit = self
                 .cached
                 .iter()
-                .find(|(frame, _)| frame.same_storage(pixels))
-            {
-                target.means = buf.clone();
-                reuse = true;
+                .find(|(frame, _)| frame.same_storage(pixels));
+            if let Some((_, tex)) = hit {
+                self.source = Some(tex.clone());
             } else {
-                if self.cached.len() >= self.loop_len {
-                    self.cached.clear()
+                // A texture retained by a different frame must never be overwritten.
+                if !self.cached.is_empty()
+                    || self
+                        .source
+                        .as_ref()
+                        .is_none_or(|t| (t.width(), t.height(), t.format()) != (sw, sh, format))
+                {
+                    self.source = Some(texture(
+                        device,
+                        "Sensor",
+                        sw,
+                        sh,
+                        format,
+                        TextureUsages::COPY_DST,
+                    ));
                 }
-                if !self.cached.is_empty() {
-                    target.means = make_means(device, bytes)
+                let raw = self.source.as_ref()?;
+                let (width, height, factor) =
+                    (key.width as usize, key.height as usize, key.bin as usize);
+                let n = sw as usize * sh as usize;
+                let data: &[u8] = match pixels {
+                    Pixels::U16(v) if reduced => {
+                        self.integers.resize(n, 0);
+                        super::bin_mean_shade(v, width, height, factor, &mut self.integers, |m| {
+                            (m + 0.5) as u16
+                        });
+                        bytemuck::cast_slice(&self.integers)
+                    }
+                    Pixels::F32(v) if reduced => {
+                        self.floats.resize(n, 0.);
+                        super::bin_mean_shade(v, width, height, factor, &mut self.floats, |m| m);
+                        bytemuck::cast_slice(&self.floats)
+                    }
+                    Pixels::U16(v) => bytemuck::cast_slice(v),
+                    Pixels::F32(v) => bytemuck::cast_slice(v),
+                };
+                // For zoomed views the source slice starts at the crop, with
+                // the original row pitch. No intermediate cropped allocation.
+                let offset = (y as usize * width + x as usize) * stride as usize;
+                queue.write_texture(
+                    raw.as_image_copy(),
+                    &data[offset..],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(if reduced { sw } else { key.width } * stride),
+                        rows_per_image: None,
+                    },
+                    raw.size(),
+                );
+                if cache_loop {
+                    if self.cached.len() >= self.loop_len {
+                        self.cached.clear();
+                    }
+                    self.cached.push((pixels.clone(), raw.clone()));
                 }
-                self.cached.push((pixels.clone(), target.means.clone()));
             }
-        }
-        if !reuse && self.serial != Some(key.frame_serial) {
-            queue.write_texture(
-                raw.as_image_copy(),
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(key.width * stride),
-                    rows_per_image: None,
-                },
-                raw.size(),
-            );
             self.serial = Some(key.frame_serial);
         }
+        let raw = self.source.as_ref()?;
         let m = key.shading.transfer_map();
         let mut params = [0u32; 12 + 256];
-        params[..4].copy_from_slice(&[key.bin, u32::from(stride == 2), x, y]);
+        params[..4].copy_from_slice(&[bin, u32::from(stride == 2), 0, 0]);
         params[4..12].copy_from_slice(
             &[
                 m.scale_min,
@@ -395,7 +426,8 @@ mod tests {
                 .iter()
                 .all(|px| px[0] == (expected * 255 / 65535) as u8));
             if serial == 12 && bin == 4 {
-                assert_eq!(gpu.serial, Some(11))
+                assert_eq!(gpu.source.as_ref().unwrap(), &gpu.cached[0].1);
+                assert_eq!(gpu.source.as_ref().unwrap().width(), w.div_ceil(bin));
             }
         }
         gpu.set_loop_len(0);
@@ -405,13 +437,16 @@ mod tests {
             .iter()
             .enumerate()
         {
-            for (bin, region) in [
-                (1, None),
-                (4, None),
-                (3, None),
-                (1, Some([3, 7, 68, 44])),
-                (1, Some([4, 8, 69, 45])),
+            for (bin, region, count) in [
+                (1, None, 0),
+                (4, None, 0),
+                (3, None, 0),
+                (4, None, 2),
+                (3, None, 2),
+                (1, Some([3, 7, 68, 44]), 0),
+                (1, Some([4, 8, 69, 45]), 0),
             ] {
+                gpu.set_loop_len(count);
                 for (transfer, gamma, kind) in [
                     (TransferFn::Linear, 1., ColormapKind::Grayscale),
                     (TransferFn::Linear, 2.2, ColormapKind::Hot),

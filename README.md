@@ -169,10 +169,13 @@ shows frame dimensions, bit depth, display FPS, and cursor measurements.
 Scale changes apply immediately during pause. Display processing leaves
 the original pixels available for hover, analysis and recording.
 
-**View → GPU image rendering** enables GPU mean binning, linear/gamma
-and asinh stretch, colormap lookup and batched star markers in the main
-view. It starts enabled when the device supports the compute pipeline.
-Turn it off to compare the CPU renderer on the same frame. Frames beyond
+**View → GPU image rendering** enables GPU linear/gamma and asinh
+stretch, colormap lookup and batched star markers in the main view.
+Live camera frames use GPU mean binning. At reduced zoom, FITS frames
+are mean-binned on the CPU before upload to reduce transfer size. At
+full resolution the GPU receives only the visible tiles. GPU rendering
+starts enabled when the device supports the compute pipeline.
+Turn it off to compare the CPU renderer on the same frame. Textures beyond
 device limits use the CPU automatically. The separate ROI window keeps its
 existing rendering path.
 

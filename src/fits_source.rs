@@ -222,6 +222,7 @@ impl FitsSource {
     pub fn from_file_with_preview(path: &str, preview: impl FnOnce(Pixels, u32, u32, u8)) -> Result<Self> {
         let mut reader = BufReader::new(File::open(path)?);
         let mut preview = Some(preview);
+        let mut raw_frames = Vec::new();
 
         let mut width = 0u32;
         let mut height = 0u32;
@@ -230,9 +231,8 @@ impl FitsSource {
         // integer data. `None` for float data, which has no natural range.
         let mut header_depth: Option<u8> = None;
 
-        // Pick out the image HDUs (cheap, header-only) first, then convert
-        // their pixels in parallel: a recording is one HDU per frame, and a
-        // single-threaded pass over a multi-GB file is most of the load time.
+        // Share a single-plane preview with playback. Convert the remaining
+        // HDUs in parallel, retaining file order.
         let mut images: Vec<(PixelData, f64, f64)> = Vec::new();
         for index in 0usize.. {
             let hdu = match Hdu::read_from(&mut reader) {
@@ -245,7 +245,7 @@ impl FitsSource {
                 HduData::Image(im) if im.axes.len() >= 2 => im,
                 _ => continue,
             };
-            if images.is_empty() {
+            if preview.is_some() {
                 header_depth = hdu
                     .header
                     .get_int("BITDEPTH")
@@ -261,7 +261,7 @@ impl FitsSource {
 
             let w = img.axes[0] as u32;
             let h = img.axes[1] as u32;
-            if images.is_empty() {
+            if preview.is_some() {
                 width = w;
                 height = h;
             } else if w != width || h != height {
@@ -272,31 +272,37 @@ impl FitsSource {
             let bzero = hdu.header.get_float("BZERO").unwrap_or(0.0);
             if let Some(preview) = preview.take() {
                 let npix = (w as usize) * (h as usize);
-                let first = convert(first_frame(&img.pixels, npix), bscale, bzero);
+                let single = img.pixels.len() == npix;
+                let first = if single {
+                    convert(img.pixels, bscale, bzero)
+                } else {
+                    let plane = first_frame(&img.pixels, npix);
+                    images.push((img.pixels, bscale, bzero));
+                    convert(plane, bscale, bzero)
+                };
                 let depth = header_depth.unwrap_or_else(|| depth_for_max(first.max_value()));
                 let pixels = match first {
                     Raw::U16(v) => Pixels::U16(Arc::new(v)),
                     Raw::F32(v) => Pixels::F32(Arc::new(v)),
                 };
+                if single {
+                    raw_frames.push(pixels.clone());
+                }
                 preview(pixels, w, h, depth);
+                continue;
             }
             images.push((img.pixels, bscale, bzero));
         }
 
         let npix = (width as usize) * (height as usize);
-        let mut raw_frames: Vec<Raw> = Vec::new();
         let converted: Vec<Raw> = images
             .into_par_iter()
             .map(|(px, bscale, bzero)| convert(px, bscale, bzero))
             .collect();
         for raw in converted {
             match raw {
-                Raw::U16(v) => raw_frames.extend(split_frames(v, npix).into_iter().map(|f| {
-                    Raw::U16(Arc::try_unwrap(f).unwrap_or_else(|a| (*a).clone()))
-                })),
-                Raw::F32(v) => raw_frames.extend(split_frames(v, npix).into_iter().map(|f| {
-                    Raw::F32(Arc::try_unwrap(f).unwrap_or_else(|a| (*a).clone()))
-                })),
+                Raw::U16(v) => raw_frames.extend(split_frames(v, npix).into_iter().map(Pixels::U16)),
+                Raw::F32(v) => raw_frames.extend(split_frames(v, npix).into_iter().map(Pixels::F32)),
             }
         }
 
@@ -306,11 +312,11 @@ impl FitsSource {
 
         // One storage type for the whole file: if any HDU needed f32, widen the
         // rest so frame order is preserved and every frame plays the same way.
-        let frames = if raw_frames.iter().all(|r| matches!(r, Raw::U16(_))) {
+        let frames = if raw_frames.iter().all(|r| matches!(r, Pixels::U16(_))) {
             FitsFrames::U16(
                 raw_frames
                     .into_iter()
-                    .map(|r| match r { Raw::U16(v) => Arc::new(v), Raw::F32(_) => unreachable!() })
+                    .map(|r| match r { Pixels::U16(v) => v, Pixels::F32(_) => unreachable!() })
                     .collect(),
             )
         } else {
@@ -318,8 +324,8 @@ impl FitsSource {
                 raw_frames
                     .into_par_iter()
                     .map(|r| match r {
-                        Raw::F32(v) => Arc::new(v),
-                        Raw::U16(v) => Arc::new(v.iter().map(|&x| x as f32).collect()),
+                        Pixels::F32(v) => v,
+                        Pixels::U16(v) => Arc::new(v.iter().map(|&x| x as f32).collect()),
                     })
                     .collect(),
             )
